@@ -216,11 +216,6 @@ void handle_gps_message(int msg_id, cJSON* data) {
       send_gps_line((char*)j_str(data, "text"));
       break;
 
-    /* case 102 (Display News) - Assuming we add MSG_DISPLAY_NEWS */
-    case 102:
-      display_news(gps_sockfd);
-      break;
-
     case MSG_UPDATE_MONEY: /* 120 */
       new_client_id = (unsigned int)j_int(data, "user_id");
       new_client_money = (long)j_double(data, "money");
@@ -392,6 +387,7 @@ void handle_client_message(int player_id, int msg_id, cJSON* data) {
       getting_card = 0;
       show_cardmsg(sit, card);
       throw_card(card);
+      record_discard(sit, card);
       return_cursor();
 
       /* 從該玩家手牌中移除打出的牌，避免迴圈變數遮蔽造成未初始化索引 */
@@ -879,6 +875,7 @@ void handle_serv_message(int msg_id, cJSON* data) {
         show_cardmsg(sit, card);
         current_card = card;
         throw_card(card);
+        record_discard(sit, card);
         return_cursor();
         current_id = uid;
       }

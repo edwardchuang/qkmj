@@ -36,46 +36,75 @@ void init_check_mode() {
   }
 
   if (ai_is_enabled()) {
-    ai_decision_t dec =
-        ai_get_decision(AI_PHASE_CLAIM, current_card, card_owner);
-    int ai_check_id = 0;
-    if (dec.action == AI_ACTION_EAT)
-      ai_check_id = EAT;
-    else if (dec.action == AI_ACTION_PONG)
-      ai_check_id = PONG;
-    else if (dec.action == AI_ACTION_KANG)
-      ai_check_id = KANG;
-    else if (dec.action == AI_ACTION_WIN)
-      ai_check_id = MAKE;
+    /* 區分自摸/暗槓（AI_PHASE_DISCARD）與他家打牌吃碰槓胡（AI_PHASE_CLAIM） */
+    int is_self_draw = (card_owner == my_sit);
+    ai_phase_t phase = is_self_draw ? AI_PHASE_DISCARD : AI_PHASE_CLAIM;
+    int from_seat = is_self_draw ? 0 : card_owner;
+    ai_decision_t dec = ai_get_decision(phase, current_card, from_seat);
 
-    if (ai_check_id != 0 && check_flag[my_sit][ai_check_id]) {
-      if (ai_check_id == EAT) {
-        int card1 = dec.meld_cards[0];
-        int card2 = dec.meld_cards[1];
-        int type = 0;
-        if ((card1 == current_card + 1 || card2 == current_card + 1) &&
-            (card1 == current_card + 2 || card2 == current_card + 2))
-          type = 7;
-        else if ((card1 == current_card - 1 || card2 == current_card - 1) &&
-                 (card1 == current_card + 1 || card2 == current_card + 1))
-          type = 8;
-        else if ((card1 == current_card - 2 || card2 == current_card - 2) &&
-                 (card1 == current_card - 1 || card2 == current_card - 1))
-          type = 9;
+    /* 若 AI API 呼叫失敗且已切換為手動模式，改由下方手動介面顯示選項 */
+    if (ai_is_enabled()) {
+      int ai_check_id = 0;
+      if (dec.action == AI_ACTION_EAT)
+        ai_check_id = EAT;
+      else if (dec.action == AI_ACTION_PONG)
+        ai_check_id = PONG;
+      else if (dec.action == AI_ACTION_KANG)
+        ai_check_id = KANG;
+      else if (dec.action == AI_ACTION_WIN)
+        ai_check_id = MAKE;
 
-        if (type != 0) {
-          write_check(type);
-          input_mode = PLAY_MODE;
-          return;
+      int chosen_check = 0;
+      if (ai_check_id != 0 && check_flag[my_sit][ai_check_id]) {
+        if (ai_check_id == EAT) {
+          int card1 = dec.meld_cards[0];
+          int card2 = dec.meld_cards[1];
+          int rank = current_card % 10;
+          int type = 0;
+
+          if (current_card >= 1 && current_card <= 29) {
+            if (rank >= 1 && rank <= 7 &&
+                (card1 == current_card + 1 || card2 == current_card + 1) &&
+                (card1 == current_card + 2 || card2 == current_card + 2) &&
+                search_card(my_sit, current_card + 1) >= 0 &&
+                search_card(my_sit, current_card + 2) >= 0) {
+              type = 7;
+            } else if (rank >= 2 && rank <= 8 &&
+                       (card1 == current_card - 1 ||
+                        card2 == current_card - 1) &&
+                       (card1 == current_card + 1 ||
+                        card2 == current_card + 1) &&
+                       search_card(my_sit, current_card - 1) >= 0 &&
+                       search_card(my_sit, current_card + 1) >= 0) {
+              type = 8;
+            } else if (rank >= 3 && rank <= 9 &&
+                       (card1 == current_card - 2 ||
+                        card2 == current_card - 2) &&
+                       (card1 == current_card - 1 ||
+                        card2 == current_card - 1) &&
+                       search_card(my_sit, current_card - 2) >= 0 &&
+                       search_card(my_sit, current_card - 1) >= 0) {
+              type = 9;
+            }
+          }
+          /* 若 AI 回傳無效吃牌組合，安全退回放棄 (0) 而非進入手動選單 */
+          chosen_check = type;
+        } else {
+          chosen_check = ai_check_id;
         }
-      } else {
-        write_check(ai_check_id);
-        input_mode = PLAY_MODE;
-        return;
       }
-    } else {
-      write_check(0);
-      input_mode = PLAY_MODE;
+
+      write_check(chosen_check);
+      if (chosen_check != 0) {
+        /* 已選擇吃/碰/槓/胡，暫停出牌避免在伺服器回覆前誤觸 AI 自動出牌 */
+        play_mode = WAIT_CARD;
+      }
+      if (input_mode == TALK_MODE) {
+        current_mode = PLAY_MODE;
+      } else {
+        input_mode = PLAY_MODE;
+      }
+      return_cursor();
       return;
     }
   }

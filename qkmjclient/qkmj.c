@@ -226,6 +226,17 @@ void process_new_card(int sit, int card) {
   if (!check_flower(sit, card)) play_mode = THROW_CARD;
 }
 
+/* 記錄各座位打出的牌（牌河歷史），供 AI 狀態序列化使用 */
+void record_discard(int sit, int card) {
+  if (sit < 1 || sit > 4) return;
+  if (card <= 0 || card == 20) return;
+  if (pool[sit].discard_count < 0 ||
+      pool[sit].discard_count >= POOL_MAX_DISCARDS) {
+    return;
+  }
+  pool[sit].discards[pool[sit].discard_count++] = (char)card;
+}
+
 /* Throw cards to the table */
 void throw_card(int card) {
   int x, y;
@@ -302,6 +313,11 @@ void send_one_card(int id) {
   }
   cJSON_Delete(payload);
 
+  /* 先傳送 304 MSG_GET_CARD，確保客戶端進入自摸/暗槓檢查前已更新手牌與 current_card */
+  payload = cJSON_CreateObject();
+  cJSON_AddNumberToObject(payload, "card", card);
+  send_json(player[id].sockfd, MSG_GET_CARD, payload);
+
   clear_check_flag(sit);
   check_flag[sit][3] = check_kang(sit, card);
   check_flag[sit][4] = check_make(sit, card, 0);
@@ -321,11 +337,6 @@ void send_one_card(int id) {
       send_json(player[table[sit]].sockfd, MSG_CHECK_CARD, payload);
       break;
     }
-  
-  /* 304 MSG_GET_CARD */
-  payload = cJSON_CreateObject();
-  cJSON_AddNumberToObject(payload, "card", card);
-  send_json(player[id].sockfd, MSG_GET_CARD, payload);
 
   gettimeofday(&before, (struct timezone*)0);
 }
@@ -459,6 +470,8 @@ void opening() {
     pool[i].num = 16;
     check_for[i] = 0;
     pool[i].out_card_index = 0;
+    pool[i].discard_count = 0;
+    memset(pool[i].discards, 0, sizeof(pool[i].discards));
     for (j = 0; j < 8; j++) pool[i].flower[j] = 0;
     pool[i].time = 0;
   }
@@ -827,30 +840,12 @@ void gps() {
       if (input_mode) process_key();
     }
     
-    /* AI Hook: Auto-Draw */
+    /* AI 自動摸牌觸發點 */
     if (input_mode == PLAY_MODE && play_mode == GET_CARD && ai_is_enabled()) {
         action_draw_card();
     }
 
-    /* AI Hook: Check Mode (Self-Draw Win/Kang) */
-    if (input_mode == CHECK_MODE && in_check[my_sit] && ai_is_enabled()) {
-        ai_decision_t dec = ai_get_decision(AI_PHASE_DISCARD, current_card, 0);
-        if (dec.action == AI_ACTION_WIN) {
-             write_check(4);
-             input_mode = PLAY_MODE;
-             return_cursor();
-        } else if (dec.action == AI_ACTION_KANG) {
-             write_check(3);
-             input_mode = PLAY_MODE;
-             return_cursor();
-        } else {
-             write_check(0);
-             input_mode = PLAY_MODE;
-             return_cursor();
-        }
-    }
-    
-    /* AI Hook: Discard Phase */
+    /* AI 自動出牌觸發點（吃/碰/槓/胡與自摸判斷已統一由 checkscr.c:init_check_mode 處理） */
     if (input_mode == PLAY_MODE && play_mode == THROW_CARD && ai_is_enabled()) {
         ai_decision_t dec = ai_get_decision(AI_PHASE_DISCARD, current_card, 0);
         if (dec.action == AI_ACTION_DISCARD) {

@@ -18,9 +18,24 @@ static char ai_endpoint[512] = "http://localhost:8000";
 static char ai_session_id[40] = "";
 static char ai_gcp_session_name[512] = "";
 static char ai_auth_token[4096] = "";
+static FILE *ai_debug_fp = NULL;
 
-#define AI_LOG(...) if (ai_debug_enabled) { printf(__VA_ARGS__); }
-#define AI_ERR(...) fprintf(stderr, __VA_ARGS__)
+/* 避免使用 printf 干擾 ncurses 終端畫面，改輸出至 AI_DEBUG_LOG 檔案或 stderr */
+#define AI_LOG(...)                                           \
+  do {                                                        \
+    if (ai_debug_enabled) {                                   \
+      FILE *ai_log_fp_ = ai_debug_fp ? ai_debug_fp : stderr;  \
+      fprintf(ai_log_fp_, __VA_ARGS__);                       \
+      fflush(ai_log_fp_);                                     \
+    }                                                         \
+  } while (0)
+
+#define AI_ERR(...)                                          \
+  do {                                                       \
+    FILE *ai_err_fp_ = ai_debug_fp ? ai_debug_fp : stderr;   \
+    fprintf(ai_err_fp_, __VA_ARGS__);                        \
+    fflush(ai_err_fp_);                                      \
+  } while (0)
 
 struct memory {
   char *response;
@@ -53,7 +68,7 @@ static void ai_configure_tls(CURL *curl) {
     }
 }
 
-static void ai_refresh_token() {
+static void ai_refresh_token(void) {
     if (!is_reasoning_engine) return;
 
     struct memory chunk = {NULL, 0};
@@ -94,6 +109,7 @@ static void ai_send_log_to_server(const char* type, cJSON* req, cJSON* resp, con
     if (!ai_session_id[0] || gps_sockfd <= 0) return;
 
     cJSON *log = cJSON_CreateObject();
+    if (!log) return;
     cJSON_AddStringToObject(log, "level", "ai_trace");
     cJSON_AddNumberToObject(log, "timestamp", (double)time(NULL) * 1000.0);
     cJSON_AddStringToObject(log, "session_id", ai_session_id);
@@ -104,8 +120,8 @@ static void ai_send_log_to_server(const char* type, cJSON* req, cJSON* resp, con
     if (resp) cJSON_AddItemToObject(log, "response", cJSON_Duplicate(resp, 1));
     if (err) cJSON_AddStringToObject(log, "error", err);
 
-    /* Use send_json to send message ID 901 (AI Log) */
-    send_json(gps_sockfd, 901, log); 
+    /* 使用 send_json 傳送 AI 追蹤日誌 (MSG_LOG_TRACE) */
+    send_json(gps_sockfd, MSG_LOG_TRACE, log);
 }
 
 static size_t write_callback(void *data, size_t size, size_t nmemb, void *userp) {
@@ -126,7 +142,7 @@ static size_t write_callback(void *data, size_t size, size_t nmemb, void *userp)
   return realsize;
 }
 
-static void generate_session_id() {
+static void generate_session_id(void) {
     srand((unsigned int)time(NULL) ^ (unsigned int)rand());
     snprintf(ai_session_id, sizeof(ai_session_id),
         "%04x%04x-%04x-%04x-%04x-%04x%04x%04x",
@@ -141,7 +157,7 @@ static void generate_session_id() {
 static chtype ai_save_buf[3][20];
 static int ai_saved = 0;
 
-static void show_ai_thinking() {
+static void show_ai_thinking(void) {
     if (!stdscr) return;
     if (ai_saved) return;
 
@@ -166,7 +182,7 @@ static void show_ai_thinking() {
     wrefresh(stdscr);
 }
 
-static void hide_ai_thinking() {
+static void hide_ai_thinking(void) {
     if (!stdscr || !ai_saved) return;
 
     int x = 30, y = 11;
@@ -182,7 +198,7 @@ static void hide_ai_thinking() {
     wrefresh(stdscr);
 }
 
-static int ai_register_session() {
+static int ai_register_session(void) {
     CURL *curl;
     CURLcode res;
     char url[1024];
@@ -192,6 +208,11 @@ static int ai_register_session() {
     struct memory chunk = {NULL, 0};
 
     if (!ai_session_id[0]) return 0;
+
+    if (is_reasoning_engine) {
+        /* 重新註冊前清除舊的 Agent Engine Session 名稱 */
+        ai_gcp_session_name[0] = '\0';
+    }
 
     curl = curl_easy_init();
     if (curl) {
@@ -214,13 +235,17 @@ static int ai_register_session() {
                 snprintf(sq, remaining, ":query");
             } else {
                 // Ensure it has :query if it's missing (GCP requirement for method dispatch)
-                if (strstr(url, ":query") == NULL) {
+                char *q_method = strstr(url, ":query");
+                if (q_method == NULL) {
                     char *q = strchr(url, '?');
-                    if (q) *q = '\0'; // Strip params
-                    strncat(url, ":query", sizeof(url) - strlen(url) - 1);
+                    if (q) *q = '\0'; /* 去除查詢參數 */
+                    size_t url_len = strlen(url);
+                    if (url_len < sizeof(url) - 1) {
+                        snprintf(url + url_len, sizeof(url) - url_len, ":query");
+                    }
                 } else {
                     // Strip params after :query
-                    char *q = strchr(strstr(url, ":query"), '?');
+                    char *q = strchr(q_method, '?');
                     if (q) *q = '\0';
                 }
             }
@@ -353,14 +378,35 @@ static int ai_register_session() {
     return success;
 }
 
-void ai_init() {
-    char *env_mode = getenv("AI_MODE");
-    char *env_endpoint = getenv("AI_ENDPOINT");
-    char *env_ae_region = getenv("AI_AGENTENGINE_REGION");
-    char *env_ae_projectid = getenv("AI_AGENTENGINE_PROJECTID");
-    char *env_ae_reid = getenv("AI_AGENTENGINE_RESOURCEID");
-    char *env_token = getenv("AI_TOKEN");
-    char *env_debug = getenv("AI_DEBUG");
+void ai_init(void) {
+    const char *env_mode = getenv("AI_MODE");
+    const char *env_endpoint = getenv("AI_ENDPOINT");
+    const char *env_ae_region = getenv("AI_AGENTENGINE_REGION");
+    const char *env_ae_projectid = getenv("AI_AGENTENGINE_PROJECTID");
+    const char *env_ae_reid = getenv("AI_AGENTENGINE_RESOURCEID");
+    const char *env_token = getenv("AI_TOKEN");
+    const char *env_debug = getenv("AI_DEBUG");
+    const char *env_debug_log = getenv("AI_DEBUG_LOG");
+
+    /* 重新初始化前先重置模式旗標並關閉既有除錯日誌檔案 */
+    is_reasoning_engine = 0;
+    if (ai_debug_fp != NULL && ai_debug_fp != stderr) {
+        fclose(ai_debug_fp);
+        ai_debug_fp = NULL;
+    }
+
+    if (env_debug_log != NULL && env_debug_log[0] != '\0') {
+        FILE *fp = fopen(env_debug_log, "a");
+        if (fp != NULL) {
+            ai_debug_fp = fp;
+        } else {
+            ai_debug_fp = stderr;
+            fprintf(stderr, "[AI ERROR] Failed to open AI_DEBUG_LOG '%s', falling back to stderr\n",
+                    env_debug_log);
+        }
+    } else {
+        ai_debug_fp = stderr;
+    }
     
     if (env_ae_region && env_ae_projectid && env_ae_reid) {
         snprintf(ai_endpoint, sizeof(ai_endpoint), 
@@ -413,22 +459,26 @@ void ai_maybe_auto_enable(void) {
     }
 }
 
-void ai_cleanup() {
+void ai_cleanup(void) {
     if (curl_initialized) {
         curl_global_cleanup();
         curl_initialized = 0;
     }
+    if (ai_debug_fp != NULL && ai_debug_fp != stderr) {
+        fclose(ai_debug_fp);
+        ai_debug_fp = NULL;
+    }
 }
 
-int ai_is_enabled() {
+int ai_is_enabled(void) {
     return ai_enabled;
 }
 
-const char* ai_get_session_id() {
+const char* ai_get_session_id(void) {
     return ai_session_id;
 }
 
-const char* ai_get_endpoint() {
+const char* ai_get_endpoint(void) {
     return ai_endpoint;
 }
 
@@ -450,46 +500,61 @@ void ai_set_enabled(int enabled) {
     }
 }
 
-// Helper to add player state
-void add_player_state(cJSON *players_array, int seat_idx) {
+/* 輔助函式：將單一座位玩家狀態序列化並加入 players 陣列 */
+static void add_player_state(cJSON *players_array, int seat_idx) {
     cJSON *player_obj = cJSON_CreateObject();
     int i;
     cJSON *hand_array, *meld_array, *discard_array, *flower_array;
 
+    if (!player_obj || seat_idx < 1 || seat_idx > 4) {
+        if (player_obj) cJSON_Delete(player_obj);
+        return;
+    }
+
     cJSON_AddNumberToObject(player_obj, "seat", seat_idx);
-    cJSON_AddNumberToObject(player_obj, "score", player[table[seat_idx]].money); // Approximate score using money
+    cJSON_AddNumberToObject(player_obj, "score", player[table[seat_idx]].money);
     cJSON_AddBoolToObject(player_obj, "is_me", (seat_idx == my_sit));
 
     if (seat_idx == my_sit) {
         hand_array = cJSON_CreateArray();
-        for(i=0; i<pool[seat_idx].num; i++) {
-            cJSON_AddItemToArray(hand_array, cJSON_CreateNumber(pool[seat_idx].card[i]));
+        for (i = 0; i < pool[seat_idx].num; i++) {
+            cJSON_AddItemToArray(hand_array, cJSON_CreateNumber((unsigned char)pool[seat_idx].card[i]));
         }
         cJSON_AddItemToObject(player_obj, "hand", hand_array);
     } else {
         cJSON_AddNumberToObject(player_obj, "hand_count", pool[seat_idx].num);
     }
 
-    // Exposed melds
+    /* 已公開的副露（吃/碰/明槓/暗槓/加槓） */
     meld_array = cJSON_CreateArray();
     for (i = 0; i < pool[seat_idx].out_card_index; i++) {
         cJSON *meld = cJSON_CreateObject();
         int type = pool[seat_idx].out_card[i][0];
         if (type == 1 || type == 2 || type == 3 || type == 11 || type == 12) {
-             cJSON_AddNumberToObject(meld, "type", type);
-             cJSON_AddNumberToObject(meld, "card", pool[seat_idx].out_card[i][1]); 
-             cJSON_AddItemToArray(meld_array, meld);
+            cJSON_AddNumberToObject(meld, "type", type);
+            cJSON_AddNumberToObject(meld, "card", (unsigned char)pool[seat_idx].out_card[i][1]);
+            cJSON_AddItemToArray(meld_array, meld);
+        } else {
+            cJSON_Delete(meld);
         }
     }
     cJSON_AddItemToObject(player_obj, "melds", meld_array);
 
-    // Discards (placeholder)
+    /* 該座位已打出的牌（牌河紀錄） */
     discard_array = cJSON_CreateArray();
-    cJSON_AddItemToObject(player_obj, "discards", discard_array); 
+    int discard_count = pool[seat_idx].discard_count;
+    if (discard_count > POOL_MAX_DISCARDS) {
+        discard_count = POOL_MAX_DISCARDS;
+    }
+    for (i = 0; i < discard_count; i++) {
+        cJSON_AddItemToArray(discard_array,
+                             cJSON_CreateNumber((unsigned char)pool[seat_idx].discards[i]));
+    }
+    cJSON_AddItemToObject(player_obj, "discards", discard_array);
 
-    // Flowers
+    /* 已補花紀錄 */
     flower_array = cJSON_CreateArray();
-    for (i=0; i<8; i++) {
+    for (i = 0; i < 8; i++) {
         if (pool[seat_idx].flower[i]) cJSON_AddItemToArray(flower_array, cJSON_CreateNumber(i));
     }
     cJSON_AddItemToObject(player_obj, "flowers", flower_array);
@@ -499,6 +564,15 @@ void add_player_state(cJSON *players_array, int seat_idx) {
 
 void ai_set_reasoning_engine(int enabled) {
     is_reasoning_engine = enabled;
+}
+
+void ai_set_gcp_session_name(const char* session_name) {
+    if (session_name == NULL || session_name[0] == '\0') {
+        ai_gcp_session_name[0] = '\0';
+        return;
+    }
+    strncpy(ai_gcp_session_name, session_name, sizeof(ai_gcp_session_name) - 1);
+    ai_gcp_session_name[sizeof(ai_gcp_session_name) - 1] = '\0';
 }
 
 char* ai_serialize_state(ai_phase_t phase, int card, int from_seat) {
@@ -560,129 +634,238 @@ char* ai_serialize_state(ai_phase_t phase, int card, int from_seat) {
     return json_payload;
 }
 
+/* 檢查 JSON 物件是否包含有效的字串型別 "action" 欄位 */
+static int ai_has_valid_action(const cJSON *obj) {
+    if (!cJSON_IsObject(obj)) return 0;
+    const cJSON *action_item = cJSON_GetObjectItem(obj, "action");
+    return (action_item != NULL && cJSON_IsString(action_item));
+}
+
+/* 略過開頭的空白與可選 Markdown 程式碼區塊標記 (```json 或 ```) */
+static const char* ai_skip_markdown_fence(const char *p) {
+    if (p == NULL) return NULL;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (strncmp(p, "```", 3) == 0) {
+        p += 3;
+        if (tolower((unsigned char)p[0]) == 'j' &&
+            tolower((unsigned char)p[1]) == 's' &&
+            tolower((unsigned char)p[2]) == 'o' &&
+            tolower((unsigned char)p[3]) == 'n') {
+            p += 4;
+        }
+        while (*p && isspace((unsigned char)*p)) p++;
+    }
+    return p;
+}
+
+/* 從純文字或內含 Markdown 程式碼區塊的字串中擷取合法的 AI 決策 JSON 物件 */
+static cJSON* ai_extract_decision_from_text(const char *text) {
+    if (text == NULL) return NULL;
+
+    const char *p = ai_skip_markdown_fence(text);
+    cJSON *parsed = cJSON_Parse(p);
+    if (parsed != NULL) {
+        if (ai_has_valid_action(parsed)) return parsed;
+        cJSON_Delete(parsed);
+    }
+
+    /* 若開頭夾雜說明文字，搜尋內嵌之 Markdown 程式碼區塊 */
+    const char *fence = strstr(p, "```");
+    while (fence != NULL) {
+        const char *inner = ai_skip_markdown_fence(fence);
+        parsed = cJSON_Parse(inner);
+        if (parsed != NULL) {
+            if (ai_has_valid_action(parsed)) return parsed;
+            cJSON_Delete(parsed);
+        }
+        fence = strstr(fence + 3, "```");
+    }
+
+    /* 最後嘗試從大括號位置解析內嵌 JSON 決策物件 */
+    const char *brace = strchr(p, '{');
+    while (brace != NULL) {
+        parsed = cJSON_Parse(brace);
+        if (parsed != NULL) {
+            if (ai_has_valid_action(parsed)) return parsed;
+            cJSON_Delete(parsed);
+        }
+        brace = strchr(brace + 1, '{');
+    }
+
+    return NULL;
+}
+
+/* 遍歷 Gemini content.parts 陣列，略過 "thought": true 思考片段並擷取決策 JSON */
+static cJSON* ai_extract_decision_from_parts(const cJSON *parts) {
+    if (parts == NULL || !cJSON_IsArray(parts)) return NULL;
+
+    int part_count = cJSON_GetArraySize(parts);
+    for (int i = 0; i < part_count; i++) {
+        cJSON *part = cJSON_GetArrayItem(parts, i);
+        if (part == NULL || !cJSON_IsObject(part)) continue;
+
+        /* 略過 Gemini include_thoughts=True 產生的推理過程片段 */
+        cJSON *thought = cJSON_GetObjectItem(part, "thought");
+        if (cJSON_IsTrue(thought)) {
+            continue;
+        }
+
+        cJSON *text = cJSON_GetObjectItem(part, "text");
+        if (text != NULL && cJSON_IsString(text)) {
+            cJSON *candidate = ai_extract_decision_from_text(text->valuestring);
+            if (candidate != NULL) {
+                AI_LOG("[AI DEBUG] Extracted decision JSON from part[%d]\n", i);
+                return candidate;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* 從已解析的 JSON 節點（直接物件、單一包裝物件或陣列包裝）擷取決策物件 */
+static cJSON* ai_extract_decision_from_node(const cJSON *node) {
+    if (node == NULL) return NULL;
+
+    if (cJSON_IsArray(node)) {
+        /* 陣列包裝格式：遍歷所有元素尋找包含合法決策的物件 */
+        int count = cJSON_GetArraySize(node);
+        for (int i = 0; i < count; i++) {
+            cJSON *item = cJSON_GetArrayItem(node, i);
+            cJSON *found = ai_extract_decision_from_node(item);
+            if (found != NULL) return found;
+        }
+        return NULL;
+    }
+
+    if (!cJSON_IsObject(node)) return NULL;
+
+    /* 直接決策物件：{"action": "...", "card": ...} */
+    if (ai_has_valid_action(node)) {
+        return cJSON_Duplicate(node, 1);
+    }
+
+    /* 標準 ADK / Reasoning Engine 包裝：{"content": {"parts": [...]}} */
+    cJSON *content = cJSON_GetObjectItem(node, "content");
+    if (content != NULL && cJSON_IsObject(content)) {
+        cJSON *parts = cJSON_GetObjectItem(content, "parts");
+        cJSON *found = ai_extract_decision_from_parts(parts);
+        if (found != NULL) return found;
+    }
+
+    /* 相容 Gemini GenerateContentResponse：{"candidates": [{"content": {"parts": [...]}}]} */
+    cJSON *candidates = cJSON_GetObjectItem(node, "candidates");
+    if (candidates != NULL && cJSON_IsArray(candidates)) {
+        int cand_count = cJSON_GetArraySize(candidates);
+        for (int i = 0; i < cand_count; i++) {
+            cJSON *cand = cJSON_GetArrayItem(candidates, i);
+            cJSON *found = ai_extract_decision_from_node(cand);
+            if (found != NULL) return found;
+        }
+    }
+
+    /* 相容 Vertex AI Reasoning Engine :query 包裝格式：{"output": ...} */
+    cJSON *output = cJSON_GetObjectItem(node, "output");
+    if (output != NULL) {
+        if (cJSON_IsString(output)) {
+            cJSON *found = ai_extract_decision_from_text(output->valuestring);
+            if (found != NULL) return found;
+        } else {
+            cJSON *found = ai_extract_decision_from_node(output);
+            if (found != NULL) return found;
+        }
+    }
+
+    return NULL;
+}
+
 ai_decision_t ai_parse_decision(const char* json_response) {
     ai_decision_t decision = {AI_ACTION_NONE, 0, {0, 0}};
-    const char *clean_json = json_response;
-    
-    if (!json_response) return decision;
+    if (json_response == NULL || json_response[0] == '\0') return decision;
 
-    // Skip leading whitespace
-    while (*clean_json == ' ' || *clean_json == '\n' || *clean_json == '\r' || *clean_json == '\t') clean_json++;
-    
-    // Support SSE (Server-Sent Events) by stripping 'data: ' prefix
-    if (strncmp(clean_json, "data:", 5) == 0) {
-        clean_json += 5;
-        while (*clean_json == ' ') clean_json++;
-    }
-
-    // Skip Markdown code block markers if they exist at the very beginning
-    if (strncmp(clean_json, "```json", 7) == 0) {
-        clean_json += 7;
-    } else if (strncmp(clean_json, "```", 3) == 0) {
-        clean_json += 3;
-    }
-
-    cJSON *resp_root = cJSON_Parse(clean_json);
     cJSON *target_root = NULL;
-    cJSON *temp_root = NULL;
-    
-    if (!resp_root) {
-        // If it failed to parse, maybe there is a trailing ```? 
-        // cJSON_Parse is usually okay with trailing garbage if it found a valid object, 
-        // but let's see.
-        AI_LOG("[AI ERROR] Failed to parse JSON response\n");
+    const char *cursor = json_response;
+    int parsed_any_json = 0;
+
+    /* 依序掃描回應內容，支援單筆 JSON、包裝陣列與多事件 SSE (data: ...) 串流 */
+    while (*cursor != '\0' && target_root == NULL) {
+        while (*cursor && isspace((unsigned char)*cursor)) cursor++;
+        if (*cursor == '\0') break;
+
+        /* 去除 SSE 的 data: 前綴 */
+        if (strncmp(cursor, "data:", 5) == 0) {
+            cursor += 5;
+            while (*cursor == ' ' || *cursor == '\t') cursor++;
+        }
+
+        const char *parse_start = ai_skip_markdown_fence(cursor);
+        const char *parse_end = NULL;
+        cJSON *resp_root = cJSON_ParseWithOpts(parse_start, &parse_end, 0);
+        if (resp_root != NULL) {
+            parsed_any_json = 1;
+            target_root = ai_extract_decision_from_node(resp_root);
+            cJSON_Delete(resp_root);
+            if (target_root != NULL) break;
+
+            if (parse_end != NULL && parse_end > cursor) {
+                cursor = parse_end;
+                continue;
+            }
+            break;
+        }
+
+        /* 若本行非 JSON（如 SSE event: / 註解行），跳至下一行繼續掃描 */
+        const char *next_line = strchr(cursor, '\n');
+        if (next_line == NULL) break;
+        cursor = next_line + 1;
+    }
+
+    /* 備援：僅在回應整體無法解析為 JSON 結構時，嘗試從純文字中擷取內嵌決策 */
+    if (target_root == NULL && !parsed_any_json) {
+        target_root = ai_extract_decision_from_text(json_response);
+    }
+
+    if (target_root == NULL) {
+        AI_LOG("[AI ERROR] Failed to parse valid decision JSON from response\n");
         return decision;
     }
 
-    // Check if it's the specific format from the agent (Gemini/Reasoning Engine style)
-    if (cJSON_IsArray(resp_root)) {
-        // Handle wrapped array format: [{ "content": { "parts": [{ "text": "..." }] } }]
-        cJSON *item0 = cJSON_GetArrayItem(resp_root, 0);
-        if (item0) {
-            cJSON *content = cJSON_GetObjectItem(item0, "content");
-            if (content) {
-                cJSON *parts = cJSON_GetObjectItem(content, "parts");
-                if (parts && cJSON_IsArray(parts)) {
-                    cJSON *part0 = cJSON_GetArrayItem(parts, 0);
-                    if (part0) {
-                        cJSON *text = cJSON_GetObjectItem(part0, "text");
-                        if (text && cJSON_IsString(text)) {
-                            const char *inner_json = text->valuestring;
-                            while (*inner_json == ' ' || *inner_json == '\n' || *inner_json == '\r' || *inner_json == '\t') inner_json++;
-                            if (strncmp(inner_json, "```json", 7) == 0) inner_json += 7;
-                            else if (strncmp(inner_json, "```", 3) == 0) inner_json += 3;
-                            temp_root = cJSON_Parse(inner_json);
-                            if (temp_root) target_root = temp_root;
-                        }
-                    }
-                }
-            }
-        }
-    } else if (cJSON_IsObject(resp_root)) {
-        // Handle wrapped object format: { "content": { "parts": [{ "text": "..." }] } }
-        cJSON *content = cJSON_GetObjectItem(resp_root, "content");
-        if (content) {
-            cJSON *parts = cJSON_GetObjectItem(content, "parts");
-            if (parts && cJSON_IsArray(parts)) {
-                cJSON *part0 = cJSON_GetArrayItem(parts, 0);
-                if (part0) {
-                    cJSON *text = cJSON_GetObjectItem(part0, "text");
-                    if (text && cJSON_IsString(text)) {
-                        AI_LOG("[AI DEBUG] Found wrapped JSON in object: %s\n", text->valuestring);
-                        const char *inner_json = text->valuestring;
-                        while (*inner_json == ' ' || *inner_json == '\n' || *inner_json == '\r' || *inner_json == '\t') inner_json++;
-                        if (strncmp(inner_json, "```json", 7) == 0) inner_json += 7;
-                        else if (strncmp(inner_json, "```", 3) == 0) inner_json += 3;
-                        temp_root = cJSON_Parse(inner_json);
-                        if (temp_root) target_root = temp_root;
-                    }
-                }
-            }
-        } else {
-            // Direct object: { "action": "...", "card": ... }
-            target_root = resp_root;
-        }
+    cJSON *action_item = cJSON_GetObjectItem(target_root, "action");
+    if (action_item != NULL && cJSON_IsString(action_item)) {
+        const char *act = action_item->valuestring;
+        AI_LOG("[AI DEBUG] Parsed Action: %s\n", act);
+        if (ai_str_ieq(act, "discard")) decision.action = AI_ACTION_DISCARD;
+        else if (ai_str_ieq(act, "eat")) decision.action = AI_ACTION_EAT;
+        else if (ai_str_ieq(act, "pong")) decision.action = AI_ACTION_PONG;
+        else if (ai_str_ieq(act, "kang")) decision.action = AI_ACTION_KANG;
+        else if (ai_str_ieq(act, "win")) decision.action = AI_ACTION_WIN;
+        else decision.action = AI_ACTION_PASS;
     }
 
-    if (target_root) {
-        cJSON *action_item = cJSON_GetObjectItem(target_root, "action");
-        if (action_item && cJSON_IsString(action_item)) {
-            const char *act = action_item->valuestring;
-            AI_LOG("[AI DEBUG] Parsed Action: %s\n", act);
-            if (strcmp(act, "discard") == 0) decision.action = AI_ACTION_DISCARD;
-            else if (strcmp(act, "eat") == 0) decision.action = AI_ACTION_EAT;
-            else if (strcmp(act, "pong") == 0) decision.action = AI_ACTION_PONG;
-            else if (strcmp(act, "kang") == 0) decision.action = AI_ACTION_KANG;
-            else if (strcmp(act, "win") == 0) decision.action = AI_ACTION_WIN;
-            else decision.action = AI_ACTION_PASS;
-        }
-        
-        cJSON *card_item = cJSON_GetObjectItem(target_root, "card");
-        if (card_item && cJSON_IsNumber(card_item)) {
-            decision.card = card_item->valueint;
-        }
-
-        cJSON *meld_cards = cJSON_GetObjectItem(target_root, "meld_cards");
-        if (meld_cards && cJSON_IsArray(meld_cards)) {
-            cJSON *mc1 = cJSON_GetArrayItem(meld_cards, 0);
-            cJSON *mc2 = cJSON_GetArrayItem(meld_cards, 1);
-            if (mc1) decision.meld_cards[0] = mc1->valueint;
-            if (mc2) decision.meld_cards[1] = mc2->valueint;
-        }
+    cJSON *card_item = cJSON_GetObjectItem(target_root, "card");
+    if (card_item != NULL && cJSON_IsNumber(card_item)) {
+        decision.card = card_item->valueint;
     }
 
-    if (temp_root) cJSON_Delete(temp_root);
-    cJSON_Delete(resp_root);
+    cJSON *meld_cards = cJSON_GetObjectItem(target_root, "meld_cards");
+    if (meld_cards != NULL && cJSON_IsArray(meld_cards)) {
+        cJSON *mc1 = cJSON_GetArrayItem(meld_cards, 0);
+        cJSON *mc2 = cJSON_GetArrayItem(meld_cards, 1);
+        if (mc1 != NULL && cJSON_IsNumber(mc1)) decision.meld_cards[0] = mc1->valueint;
+        if (mc2 != NULL && cJSON_IsNumber(mc2)) decision.meld_cards[1] = mc2->valueint;
+    }
+
+    cJSON_Delete(target_root);
     return decision;
 }
 
 cJSON* ai_serialize_request(const char* inner_json) {
     cJSON *wrapper = cJSON_CreateObject();
+    if (wrapper == NULL) return NULL;
+
+    const char *safe_inner = inner_json ? inner_json : "";
 
     if (is_reasoning_engine) {
-        // GCP Agent Engine format: {"input": {"message": {...}}, "class_method": "..."}
-        
-        // Determine class_method based on endpoint content
+        /* GCP Agent Engine 格式：{"input": {"user_id": "...", "session_id": "...", "message": "..."}, "class_method": "..."} */
         if (strstr(ai_endpoint, ":streamQuery") != NULL) {
             cJSON_AddStringToObject(wrapper, "class_method", "stream_query");
         } else {
@@ -691,30 +874,32 @@ cJSON* ai_serialize_request(const char* inner_json) {
 
         cJSON *input_node = cJSON_CreateObject();
         cJSON_AddStringToObject(input_node, "user_id", (char*)my_name);
-        
-        // Fix: Send inner_json as a raw string instead of a parsed object.
-        // This avoids 'Extra inputs' errors when the backend validates against the 'Content' model.
-        cJSON_AddStringToObject(input_node, "message", inner_json);
-        
+        if (ai_gcp_session_name[0] != '\0') {
+            cJSON_AddStringToObject(input_node, "session_id", ai_gcp_session_name);
+        }
+
+        /* 將 inner_json 以原始字串傳送，避免後端驗證 Content 模型時出現欄位錯誤 */
+        cJSON_AddStringToObject(input_node, "message", safe_inner);
+
         cJSON_AddItemToObject(wrapper, "input", input_node);
     } else {
-        // Local/Legacy wrapper
+        /* 本地 ADK 包裝格式 */
         cJSON_AddStringToObject(wrapper, "appName", "agent");
         cJSON_AddStringToObject(wrapper, "userId", (char*)my_name);
         cJSON_AddStringToObject(wrapper, "sessionId", ai_session_id);
-        
+
         cJSON *newMessage = cJSON_CreateObject();
         cJSON_AddStringToObject(newMessage, "role", "user");
-        
+
         cJSON *parts = cJSON_CreateArray();
         cJSON *part = cJSON_CreateObject();
-        cJSON_AddStringToObject(part, "text", inner_json);
+        cJSON_AddStringToObject(part, "text", safe_inner);
         cJSON_AddItemToArray(parts, part);
-        
+
         cJSON_AddItemToObject(newMessage, "parts", parts);
         cJSON_AddItemToObject(wrapper, "newMessage", newMessage);
     }
-    
+
     return wrapper;
 }
 
@@ -733,8 +918,18 @@ ai_decision_t ai_get_decision(ai_phase_t phase, int card, int from_seat) {
     if (!ai_enabled) return decision;
 
     inner_json = ai_serialize_state(phase, card, from_seat);
+    if (inner_json == NULL) return decision;
     wrapper = ai_serialize_request(inner_json);
+    if (wrapper == NULL) {
+        free(inner_json);
+        return decision;
+    }
     final_payload = cJSON_PrintUnformatted(wrapper);
+    if (final_payload == NULL) {
+        cJSON_Delete(wrapper);
+        free(inner_json);
+        return decision;
+    }
     
     AI_LOG("[AI DEBUG] Request Payload: %s\n", final_payload);
 
@@ -830,25 +1025,35 @@ ai_decision_t ai_get_decision(ai_phase_t phase, int card, int from_seat) {
             ai_set_enabled(0);
         }
 
-        // Log decision trace
-        // Create a copy of wrapper for logging, but replace the "text" string with the actual object
+        /* 記錄決策追蹤日誌：展開字串化的遊戲狀態為 JSON 物件，方便檢視與查詢 */
         cJSON *log_wrapper = cJSON_Duplicate(wrapper, 1);
-        cJSON *l_nm = cJSON_GetObjectItem(log_wrapper, "newMessage");
-        if (l_nm) {
-            cJSON *l_parts = cJSON_GetObjectItem(l_nm, "parts");
-            if (l_parts && cJSON_GetArraySize(l_parts) > 0) {
-                cJSON *l_part0 = cJSON_GetArrayItem(l_parts, 0);
-                if (l_part0) {
+        if (log_wrapper != NULL) {
+            cJSON *l_nm = cJSON_GetObjectItem(log_wrapper, "newMessage");
+            if (l_nm != NULL) {
+                cJSON *l_parts = cJSON_GetObjectItem(l_nm, "parts");
+                if (l_parts != NULL && cJSON_GetArraySize(l_parts) > 0) {
+                    cJSON *l_part0 = cJSON_GetArrayItem(l_parts, 0);
+                    if (l_part0 != NULL) {
+                        cJSON *parsed_inner = cJSON_Parse(inner_json);
+                        if (parsed_inner != NULL) {
+                            cJSON_ReplaceItemInObject(l_part0, "text", parsed_inner);
+                        }
+                    }
+                }
+            } else {
+                /* Reasoning Engine 模式：展開 input.message 字串為結構化 JSON */
+                cJSON *l_input = cJSON_GetObjectItem(log_wrapper, "input");
+                if (l_input != NULL && cJSON_GetObjectItem(l_input, "message") != NULL) {
                     cJSON *parsed_inner = cJSON_Parse(inner_json);
-                    if (parsed_inner) {
-                        cJSON_ReplaceItemInObject(l_part0, "text", parsed_inner);
+                    if (parsed_inner != NULL) {
+                        cJSON_ReplaceItemInObject(l_input, "message", parsed_inner);
                     }
                 }
             }
-        }
 
-        ai_send_log_to_server("decision", log_wrapper, resp_json, err);
-        cJSON_Delete(log_wrapper);
+            ai_send_log_to_server("decision", log_wrapper, resp_json, err);
+            cJSON_Delete(log_wrapper);
+        }
 
         if (resp_json) cJSON_Delete(resp_json);
         curl_easy_cleanup(curl);

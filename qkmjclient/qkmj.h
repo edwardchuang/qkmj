@@ -123,6 +123,8 @@ struct player_info {
 };
 extern struct player_info player[MAX_PLAYER];
 
+#define POOL_MAX_DISCARDS 32
+
 struct pool_info {
   char name[30];
   int num;
@@ -130,6 +132,8 @@ struct pool_info {
   int out_card_index;
   char out_card[10][6];
   char flower[10];
+  char discards[POOL_MAX_DISCARDS];
+  int discard_count;
   char door_wind;
   int first_round;
   long money;
@@ -215,7 +219,6 @@ void my_strupr(char* upper, char* org);
 void init_serv_socket();
 void init_playing_screen();
 void send_gps_line(char* msg);
-void display_news(int fd);
 void display_time(int sit);
 int leave();
 void process_key();
@@ -229,6 +232,7 @@ void change_card(int position, int card);
 void get_card(int card);
 void process_new_card(int sit, int card);
 void throw_card(int card);
+void record_discard(int sit, int card);
 void send_one_card(int id);
 void next_player();
 void display_pool(int sit);
