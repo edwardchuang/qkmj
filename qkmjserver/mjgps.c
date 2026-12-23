@@ -84,6 +84,23 @@ static void init_server_id(void) {
   snprintf(server_id, sizeof(server_id), "%s:%ld", hostname, (long)getpid());
 }
 
+/* 透過指定 socket 傳送純文字訊息封包 */
+static void send_text_to_fd(int fd, const char* text) {
+  if (fd < 0) {
+    return;
+  }
+  cJSON* payload = cJSON_CreateObject();
+  if (payload == NULL) {
+    return;
+  }
+  if (cJSON_AddStringToObject(payload, "text", text != NULL ? text : "") ==
+      NULL) {
+    cJSON_Delete(payload);
+    return;
+  }
+  send_json(fd, MSG_TEXT_MESSAGE, payload);
+}
+
 /* 更新線上玩家的 MongoDB 工作階段狀態並同步心跳時間戳記 */
 static void update_player_session_status(int player_id, const char* status,
                                          const char* table_leader) {
@@ -96,6 +113,27 @@ static void update_player_session_status(int player_id, const char* status,
              player[player_id].name);
   }
   player[player_id].last_heartbeat = time(NULL);
+}
+
+/* 解除玩家與原加入牌桌的關聯並遞減原桌人數 */
+static void detach_joined_table(int player_id) {
+  int leader_id = player[player_id].join;
+  if (leader_id > 0 && leader_id < MAX_PLAYER) {
+    if (player[leader_id].serv > 0) {
+      player[leader_id].serv--;
+    }
+    player[player_id].join = 0;
+  }
+}
+
+/* 清除所有加入指定桌長牌桌的玩家參照並恢復其大廳狀態 */
+static void release_table_members(int leader_id) {
+  for (int i = 1; i < MAX_PLAYER; i++) {
+    if (player[i].join == leader_id) {
+      player[i].join = 0;
+      update_player_session_status(i, SESSION_STATUS_LOBBY, NULL);
+    }
+  }
 }
 
 /* 從資料庫重新讀取玩家資料並同步線上快取金額 */
@@ -194,33 +232,24 @@ void display_msg(int player_id, const char* msg) {
   if (player_id < 1 || player_id >= MAX_PLAYER || player[player_id].sockfd < 0) {
     return;
   }
-  cJSON* payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text", msg ? msg : "");
-  send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(player[player_id].sockfd, msg);
 }
 
 /* 列出目前線上所有已完成登入的玩家 */
 void list_player(int fd) {
-  int i;
   char msg_buf[1000];
   int total_num = 0;
   size_t len = 0;
-  cJSON* payload;
 
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text",
-                          "-------------    目前上線使用者    --------------- ");
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, "-------------    目前上線使用者    --------------- ");
 
   msg_buf[0] = '\0';
-  for (i = 1; i < MAX_PLAYER; i++) {
+  for (int i = 1; i < MAX_PLAYER; i++) {
     if (player[i].login == 2) {
       size_t name_len = strlen(player[i].name);
       total_num++;
       if (len > 0 && (len + name_len) > 50) {
-        payload = cJSON_CreateObject();
-        cJSON_AddStringToObject(payload, "text", msg_buf);
-        send_json(fd, MSG_TEXT_MESSAGE, payload);
+        send_text_to_fd(fd, msg_buf);
         len = 0;
         msg_buf[0] = '\0';
       }
@@ -236,38 +265,24 @@ void list_player(int fd) {
 
   /* 補送迴圈結束後緩衝區內剩餘的使用者名單 */
   if (msg_buf[0] != '\0') {
-    payload = cJSON_CreateObject();
-    cJSON_AddStringToObject(payload, "text", msg_buf);
-    send_json(fd, MSG_TEXT_MESSAGE, payload);
+    send_text_to_fd(fd, msg_buf);
   }
 
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text",
-                          "--------------------------------------------------");
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, "--------------------------------------------------");
 
   snprintf(msg_buf, sizeof(msg_buf), "共 %d 人", total_num);
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text", msg_buf);
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, msg_buf);
 }
 
 /* 列出牌桌列表（mode=1 全部牌桌，mode=2 僅未滿牌桌） */
 void list_table(int fd, int mode) {
-  int i;
   char msg_buf[1000];
   int total_num = 0;
-  cJSON* payload;
 
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text", "   桌長       人數  附註");
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text",
-                          "--------------------------------------------------");
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, "   桌長       人數  附註");
+  send_text_to_fd(fd, "--------------------------------------------------");
 
-  for (i = 1; i < MAX_PLAYER; i++) {
+  for (int i = 1; i < MAX_PLAYER; i++) {
     if (player[i].login && player[i].serv > 0) {
       if (player[i].serv > 4) {
         if (player[i].serv == 5) {
@@ -288,22 +303,14 @@ void list_table(int fd, int mode) {
               : "?";
       snprintf(msg_buf, sizeof(msg_buf), "   %-10s %-4s  %s", player[i].name,
                count_str, player[i].note);
-
-      payload = cJSON_CreateObject();
-      cJSON_AddStringToObject(payload, "text", msg_buf);
-      send_json(fd, MSG_TEXT_MESSAGE, payload);
+      send_text_to_fd(fd, msg_buf);
     }
   }
 
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text",
-                          "--------------------------------------------------");
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, "--------------------------------------------------");
 
   snprintf(msg_buf, sizeof(msg_buf), "共 %d 桌", total_num);
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text", msg_buf);
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, msg_buf);
 }
 
 /* 查詢指定玩家戰績與排名 */
@@ -313,13 +320,10 @@ void list_stat(int fd, const char* name) {
   char order_buf[30];
   int total_num = 0;
   int order = 1;
-  cJSON* payload;
   struct player_record rec;
 
   if (!user_repo_find_by_name(name, &rec)) {
-    payload = cJSON_CreateObject();
-    cJSON_AddStringToObject(payload, "text", "找不到這個人!");
-    send_json(fd, MSG_TEXT_MESSAGE, payload);
+    send_text_to_fd(fd, "找不到這個人!");
     return;
   }
   snprintf(msg_buf, sizeof(msg_buf), "◇名稱:%s ", rec.name);
@@ -344,50 +348,36 @@ void list_stat(int fd, const char* name) {
            "◇金額:%ld 排名:%s 上線次數:%d 已玩局數:%d", rec.money,
            order_buf, rec.login_count, rec.game_count);
 
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text", msg_buf);
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text", msg_buf1);
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, msg_buf);
+  send_text_to_fd(fd, msg_buf1);
 }
 
 /* 查詢指定牌桌內的成員 */
 void who(int fd, const char* name) {
   char msg_buf[1000];
-  int i;
   int serv_id = -1;
   size_t len = 0;
-  cJSON* payload;
 
-  for (i = 1; i < MAX_PLAYER; i++) {
-    if (player[i].login && player[i].serv) {
-      if (strcmp(player[i].name, name) == 0) {
-        serv_id = i;
-        break;
-      }
+  for (int i = 1; i < MAX_PLAYER; i++) {
+    if (player[i].login && player[i].serv &&
+        strncmp(player[i].name, name, sizeof(player[i].name)) == 0) {
+      serv_id = i;
+      break;
     }
   }
   if (serv_id == -1) {
-    payload = cJSON_CreateObject();
-    cJSON_AddStringToObject(payload, "text", "找不到此桌");
-    send_json(fd, MSG_TEXT_MESSAGE, payload);
+    send_text_to_fd(fd, "找不到此桌");
     return;
   }
 
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text",
-                          "----------------   此桌使用者   ------------------");
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, "----------------   此桌使用者   ------------------");
 
   msg_buf[0] = '\0';
-  for (i = 1; i < MAX_PLAYER; i++) {
+  for (int i = 1; i < MAX_PLAYER; i++) {
     if (player[i].join == serv_id) {
       size_t name_len = strlen(player[i].name);
       if (len > 0 && (len + name_len) > 53) {
-        payload = cJSON_CreateObject();
-        cJSON_AddStringToObject(payload, "text", msg_buf);
-        send_json(fd, MSG_TEXT_MESSAGE, payload);
+        send_text_to_fd(fd, msg_buf);
         len = 0;
         msg_buf[0] = '\0';
       }
@@ -401,38 +391,26 @@ void who(int fd, const char* name) {
     }
   }
   if (msg_buf[0] != '\0') {
-    payload = cJSON_CreateObject();
-    cJSON_AddStringToObject(payload, "text", msg_buf);
-    send_json(fd, MSG_TEXT_MESSAGE, payload);
+    send_text_to_fd(fd, msg_buf);
   }
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text",
-                          "--------------------------------------------------");
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, "--------------------------------------------------");
 }
 
 /* 列出目前大廳閒置中的使用者 */
 void lurker(int fd) {
-  int i;
   int total_num = 0;
   char msg_buf[1000];
   size_t len = 0;
-  cJSON* payload;
 
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text",
-                          "-------------   目前閒置之使用者   --------------- ");
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, "-------------   目前閒置之使用者   --------------- ");
 
   msg_buf[0] = '\0';
-  for (i = 1; i < MAX_PLAYER; i++) {
+  for (int i = 1; i < MAX_PLAYER; i++) {
     if (player[i].login == 2 && (player[i].join == 0 && player[i].serv == 0)) {
       size_t name_len = strlen(player[i].name);
       total_num++;
       if (len > 0 && (len + name_len) > 53) {
-        payload = cJSON_CreateObject();
-        cJSON_AddStringToObject(payload, "text", msg_buf);
-        send_json(fd, MSG_TEXT_MESSAGE, payload);
+        send_text_to_fd(fd, msg_buf);
         len = 0;
         msg_buf[0] = '\0';
       }
@@ -446,48 +424,33 @@ void lurker(int fd) {
     }
   }
   if (msg_buf[0] != '\0') {
-    payload = cJSON_CreateObject();
-    cJSON_AddStringToObject(payload, "text", msg_buf);
-    send_json(fd, MSG_TEXT_MESSAGE, payload);
+    send_text_to_fd(fd, msg_buf);
   }
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text",
-                          "--------------------------------------------------");
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, "--------------------------------------------------");
 
   snprintf(msg_buf, sizeof(msg_buf), "共 %d 人", total_num);
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text", msg_buf);
-  send_json(fd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(fd, msg_buf);
 }
 
 /* 查詢指定玩家目前所在狀態或最後連線時間 */
 void find_user(int fd, const char* name) {
   char msg_buf[1000];
-  int id;
-  cJSON* payload;
+  int id = find_user_name(name);
 
-  id = find_user_name(name);
   if (id > 0 && id < MAX_PLAYER && player[id].login == 2) {
     if (player[id].join == 0 && player[id].serv == 0) {
       snprintf(msg_buf, sizeof(msg_buf), "◇%s 閒置中", name);
-      payload = cJSON_CreateObject();
-      cJSON_AddStringToObject(payload, "text", msg_buf);
-      send_json(fd, MSG_TEXT_MESSAGE, payload);
+      send_text_to_fd(fd, msg_buf);
     }
     if (player[id].join > 0 && player[id].join < MAX_PLAYER) {
       snprintf(msg_buf, sizeof(msg_buf), "◇%s 在 %s 桌內", name,
                player[player[id].join].name);
-      payload = cJSON_CreateObject();
-      cJSON_AddStringToObject(payload, "text", msg_buf);
-      send_json(fd, MSG_TEXT_MESSAGE, payload);
+      send_text_to_fd(fd, msg_buf);
     }
     if (player[id].serv) {
       snprintf(msg_buf, sizeof(msg_buf), "◇%s 在 %s 桌內", name,
                player[id].name);
-      payload = cJSON_CreateObject();
-      cJSON_AddStringToObject(payload, "text", msg_buf);
-      send_json(fd, MSG_TEXT_MESSAGE, payload);
+      send_text_to_fd(fd, msg_buf);
     }
     return;
   }
@@ -495,15 +458,11 @@ void find_user(int fd, const char* name) {
   struct player_record rec;
   if (!user_repo_find_by_name(name, &rec)) {
     snprintf(msg_buf, sizeof(msg_buf), "◇沒有 %s 這個人", name);
-    payload = cJSON_CreateObject();
-    cJSON_AddStringToObject(payload, "text", msg_buf);
-    send_json(fd, MSG_TEXT_MESSAGE, payload);
+    send_text_to_fd(fd, msg_buf);
   } else {
     char time_buf[32];
     snprintf(msg_buf, sizeof(msg_buf), "◇%s 不在線上", name);
-    payload = cJSON_CreateObject();
-    cJSON_AddStringToObject(payload, "text", msg_buf);
-    send_json(fd, MSG_TEXT_MESSAGE, payload);
+    send_text_to_fd(fd, msg_buf);
 
     if (ctime_r(&rec.last_login_time, time_buf) != NULL) {
       time_buf[strcspn(time_buf, "\n")] = '\0';
@@ -511,25 +470,19 @@ void find_user(int fd, const char* name) {
     } else {
       snprintf(msg_buf, sizeof(msg_buf), "◇上次連線時間: 未知");
     }
-    payload = cJSON_CreateObject();
-    cJSON_AddStringToObject(payload, "text", msg_buf);
-    send_json(fd, MSG_TEXT_MESSAGE, payload);
+    send_text_to_fd(fd, msg_buf);
   }
 }
 
 /* 管理員全伺服器廣播訊息 */
 void broadcast(int player_id, const char* msg) {
-  int i;
-  cJSON* payload;
-
-  if (strcmp(player[player_id].name, ADMIN_USER) != 0) {
+  if (strncmp(player[player_id].name, ADMIN_USER,
+              sizeof(player[player_id].name)) != 0) {
     return;
   }
-  for (i = 1; i < MAX_PLAYER; i++) {
+  for (int i = 1; i < MAX_PLAYER; i++) {
     if (player[i].login == 2) {
-      payload = cJSON_CreateObject();
-      cJSON_AddStringToObject(payload, "text", msg);
-      send_json(player[i].sockfd, MSG_TEXT_MESSAGE, payload);
+      send_text_to_fd(player[i].sockfd, msg);
     }
   }
 }
@@ -537,63 +490,50 @@ void broadcast(int player_id, const char* msg) {
 /* 傳送私訊給指定線上玩家 */
 void send_msg(int player_id, char* msg) {
   char* saveptr = NULL;
-  char* target_name;
-  const char* body;
-  int i;
   char msg_buf[1100];
-  cJSON* payload;
 
   if (msg == NULL) {
     return;
   }
 
   /* 訊息格式："name message" */
-  target_name = strtok_r(msg, " ", &saveptr);
+  char* target_name = strtok_r(msg, " ", &saveptr);
   if (target_name == NULL) {
     return;
   }
-  body = (saveptr != NULL) ? saveptr : "";
+  const char* body = (saveptr != NULL) ? saveptr : "";
 
-  for (i = 1; i < MAX_PLAYER; i++) {
-    if (player[i].login == 2 && strcmp(player[i].name, target_name) == 0) {
+  for (int i = 1; i < MAX_PLAYER; i++) {
+    if (player[i].login == 2 &&
+        strncmp(player[i].name, target_name, sizeof(player[i].name)) == 0) {
       snprintf(msg_buf, sizeof(msg_buf), "*%s* %s", player[player_id].name,
                body);
-      payload = cJSON_CreateObject();
-      cJSON_AddStringToObject(payload, "text", msg_buf);
-      send_json(player[i].sockfd, MSG_TEXT_MESSAGE, payload);
+      send_text_to_fd(player[i].sockfd, msg_buf);
       return;
     }
   }
 
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text", "找不到這個人");
-  send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(player[player_id].sockfd, "找不到這個人");
 }
 
 /* 邀請指定線上玩家加入目前牌桌 */
 void invite(int player_id, const char* name) {
-  int i;
   char msg_buf[1000];
-  cJSON* payload;
-
   const char* table_name =
       (player[player_id].join > 0 && player[player_id].join < MAX_PLAYER)
           ? player[player[player_id].join].name
           : player[player_id].name;
 
-  for (i = 1; i < MAX_PLAYER; i++) {
-    if (player[i].login == 2 && strcmp(player[i].name, name) == 0) {
+  for (int i = 1; i < MAX_PLAYER; i++) {
+    if (player[i].login == 2 &&
+        strncmp(player[i].name, name, sizeof(player[i].name)) == 0) {
       snprintf(msg_buf, sizeof(msg_buf), "%s 邀請你加入 %s",
                player[player_id].name, table_name);
-      payload = cJSON_CreateObject();
-      cJSON_AddStringToObject(payload, "text", msg_buf);
-      send_json(player[i].sockfd, MSG_TEXT_MESSAGE, payload);
+      send_text_to_fd(player[i].sockfd, msg_buf);
       return;
     }
   }
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text", "找不到這個人");
-  send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(player[player_id].sockfd, "找不到這個人");
 }
 
 /* 初始化伺服器監聽 Socket */
@@ -740,7 +680,6 @@ void print_news(int fd) {
   mongoc_cursor_t* cursor =
       mongo_find_documents_with_opts(MONGO_DB_NAME, "news", query, opts);
   const bson_t* doc;
-  cJSON* payload;
 
   if (cursor != NULL) {
     while (mongoc_cursor_next(cursor, &doc)) {
@@ -749,9 +688,7 @@ void print_news(int fd) {
           BSON_ITER_HOLDS_UTF8(&iter)) {
         const char* content = bson_iter_utf8(&iter, NULL);
         if (content != NULL) {
-          payload = cJSON_CreateObject();
-          cJSON_AddStringToObject(payload, "text", content);
-          send_json(fd, MSG_TEXT_MESSAGE, payload);
+          send_text_to_fd(fd, content);
         }
       }
     }
@@ -764,27 +701,23 @@ void print_news(int fd) {
 /* 完成使用者驗證並進入大廳 */
 void welcome_user(int player_id, const struct player_record* rec) {
   char msg_buf[1000];
-  cJSON* payload;
 
   if (rec == NULL) {
     return;
   }
 
-  if (strcmp(player[player_id].version, "093") < 0 ||
+  if (strncmp(player[player_id].version, "093",
+              sizeof(player[player_id].version)) < 0 ||
       player[player_id].version[0] == '\0') {
-    payload = cJSON_CreateObject();
-    cJSON_AddStringToObject(payload, "text",
-                            "請使用 QKMJ Ver 0.93 Beta 以上版本上線");
-    send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
+    send_text_to_fd(player[player_id].sockfd,
+                    "請使用 QKMJ Ver 0.93 Beta 以上版本上線");
     send_json(player[player_id].sockfd, MSG_VERSION_ERROR, NULL);
     return;
   }
   snprintf(msg_buf, sizeof(msg_buf),
            "★★★★★　歡迎 %s 來到ＱＫ麻將  ★★★★★",
            player[player_id].name);
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text", msg_buf);
-  send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(player[player_id].sockfd, msg_buf);
 
   print_news(player[player_id].sockfd);
 
@@ -813,15 +746,12 @@ void welcome_user(int player_id, const struct player_record* rec) {
 /* 顯示目前上線與註冊總人數 */
 void show_online_users(int player_id) {
   char msg_buf[1000];
-  int total_num = 0;
   int online_num = 0;
-  int i;
-  cJSON* payload;
 
   int64_t db_count = user_repo_count_all();
-  total_num = (db_count >= 0) ? (int)db_count : 0;
+  int total_num = (db_count >= 0) ? (int)db_count : 0;
 
-  for (i = 1; i < MAX_PLAYER; i++) {
+  for (int i = 1; i < MAX_PLAYER; i++) {
     if (player[i].login == 2) {
       online_num++;
     }
@@ -829,9 +759,7 @@ void show_online_users(int player_id) {
   snprintf(msg_buf, sizeof(msg_buf),
            "◇目前上線人數: %d 人       註冊人數: %d 人", online_num,
            total_num);
-  payload = cJSON_CreateObject();
-  cJSON_AddStringToObject(payload, "text", msg_buf);
-  send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
+  send_text_to_fd(player[player_id].sockfd, msg_buf);
 }
 
 /* 重新傳送大廳狀態資訊 */
@@ -845,6 +773,9 @@ void show_current_state(int player_id) {
 /* 傳送目前金額與帳號編號給客戶端 */
 void update_client_money(int player_id) {
   cJSON* payload = cJSON_CreateObject();
+  if (payload == NULL) {
+    return;
+  }
   cJSON_AddNumberToObject(payload, "user_id", player[player_id].id);
   cJSON_AddNumberToObject(payload, "money", player[player_id].money);
   send_json(player[player_id].sockfd, MSG_UPDATE_MONEY, payload);
@@ -852,13 +783,12 @@ void update_client_money(int player_id) {
 
 /* 依玩家名稱尋找對應的線上槽位編號 */
 int find_user_name(const char* name) {
-  int i;
-
   if (name == NULL || name[0] == '\0') {
     return -1;
   }
-  for (i = 1; i < MAX_PLAYER; i++) {
-    if (player[i].login && strcmp(player[i].name, name) == 0) {
+  for (int i = 1; i < MAX_PLAYER; i++) {
+    if (player[i].login &&
+        strncmp(player[i].name, name, sizeof(player[i].name)) == 0) {
       return i;
     }
   }
@@ -887,18 +817,10 @@ void close_connection(int player_id) {
     close(player[player_id].sockfd);
     player[player_id].sockfd = -1;
   }
-  if (player[player_id].join > 0 && player[player_id].join < MAX_PLAYER &&
-      player[player[player_id].join].serv > 0) {
-    player[player[player_id].join].serv--;
-  }
+  detach_joined_table(player_id);
   /* 若離線者為桌長，清除所有加入此桌玩家的殘留 join 參照並恢復大廳狀態 */
   if (player[player_id].serv > 0) {
-    for (int i = 1; i < MAX_PLAYER; i++) {
-      if (player[i].join == player_id) {
-        player[i].join = 0;
-        update_player_session_status(i, SESSION_STATUS_LOBBY, NULL);
-      }
-    }
+    release_table_members(player_id);
   }
 
   player[player_id].login = 0;
@@ -933,6 +855,48 @@ void shutdown_server(void) {
   LOG_WARN("QKMJ Server shutdown");
   mongo_disconnect();
   exit(0);
+}
+
+/* 完成密碼驗證後的登入紀錄更新、黑名單檢查與進入大廳流程 */
+static void complete_user_login(int player_id, struct player_record* rec) {
+  if (rec == NULL) {
+    return;
+  }
+  time(&rec->last_login_time);
+  format_login_from(player_id, rec->last_login_from,
+                    sizeof(rec->last_login_from));
+  rec->login_count++;
+  if (!user_repo_save(rec)) {
+    LOG_ERROR("Failed to update login record for [%s]", rec->name);
+  }
+  if (check_user(player_id)) {
+    welcome_user(player_id, rec);
+  } else {
+    close_id(player_id);
+  }
+}
+
+/* 同步資料庫餘額並驗證玩家賭幣是否符合入桌或開桌門檻 */
+static bool verify_table_entry_funds(int player_id, const char* action_label,
+                                     bool log_denial) {
+  if (!sync_player_money_from_db(player[player_id].name, player_id)) {
+    send_text_to_fd(player[player_id].sockfd, "查無此人");
+    return false;
+  }
+  update_client_money(player_id);
+  if (player[player_id].money <= MIN_JOIN_MONEY) {
+    char msg_buf[256];
+    if (log_denial) {
+      LOG_INFO("Join Table Denied: Player [%s] has insufficient funds (%ld)",
+               player[player_id].name, player[player_id].money);
+    }
+    snprintf(msg_buf, sizeof(msg_buf),
+             "您的賭幣（%ld）不足，必須超過 %d 元才能%s",
+             player[player_id].money, MIN_JOIN_MONEY, action_label);
+    send_text_to_fd(player[player_id].sockfd, msg_buf);
+    return false;
+  }
+  return true;
 }
 
 /* 接受新客戶端連線並檢查伺服器人數上限 */
@@ -982,20 +946,356 @@ static void handle_new_connection(void) {
   LOG_INFO("Connected with %s", climark);
 
   if (player_id > login_limit) {
-    cJSON* payload = cJSON_CreateObject();
-    cJSON_AddStringToObject(payload, "text",
-                            "對不起,目前使用人數超過上限, 請稍後再進來.");
-    send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
+    send_text_to_fd(player[player_id].sockfd,
+                    "對不起,目前使用人數超過上限, 請稍後再進來.");
     print_news(player[player_id].sockfd);
     close_id(player_id);
   }
 }
 
-/* 處理單一客戶端指令封包（集中執行登入驗證檢查） */
-static void handle_player_message(int player_id, int msg_id, cJSON* data) {
-  int i;
-  char msg_buf[1000];
-  cJSON* payload = NULL;
+/* 處理玩家登入名稱請求 (MSG_LOGIN) */
+static void handle_login_request(int player_id, cJSON* data) {
+  /* 僅允許尚未登入 (login == 1) 狀態設定名稱，防止已登入者冒用他人帳號 */
+  if (player[player_id].login != 1) {
+    LOG_WARN("MSG_LOGIN rejected: invalid state=%d for player_id=%d",
+             player[player_id].login, player_id);
+    return;
+  }
+
+  const char* name = j_str(data, "name");
+  size_t name_len = strlen(name);
+  bool invalid_name = (name_len == 0);
+  for (size_t k = 0; k < name_len; k++) {
+    unsigned char ch = (unsigned char)name[k];
+    if (ch <= 32 || ch == 127) {
+      invalid_name = true;
+      break;
+    }
+  }
+  if (invalid_name) {
+    send_text_to_fd(player[player_id].sockfd, "Invalid username!");
+    close_id(player_id);
+    return;
+  }
+
+  strncpy(player[player_id].name, name, sizeof(player[player_id].name) - 1);
+  player[player_id].name[sizeof(player[player_id].name) - 1] = '\0';
+
+  if (user_repo_find_by_name(player[player_id].name, NULL)) {
+    send_json(player[player_id].sockfd, MSG_LOGIN_OK, NULL);
+  } else {
+    send_json(player[player_id].sockfd, MSG_NEW_USER, NULL);
+  }
+}
+
+/* 處理既有帳號密碼驗證與重複登入偵測 (MSG_CHECK_PASSWORD) */
+static void handle_check_password(int player_id, cJSON* data) {
+  struct player_record rec;
+  if (player[player_id].login != 1 || player[player_id].name[0] == '\0') {
+    LOG_WARN("MSG_CHECK_PASSWORD rejected: invalid state=%d player_id=%d",
+             player[player_id].login, player_id);
+    return;
+  }
+  if (!user_repo_find_by_name(player[player_id].name, &rec)) {
+    send_json(player[player_id].sockfd, MSG_PASSWORD_FAIL, NULL);
+    return;
+  }
+  if (!checkpasswd(rec.password, j_str(data, "password"))) {
+    LOG_WARN("Login Failed: User [%s] from IP [%s]", player[player_id].name,
+             inet_ntoa(player[player_id].addr.sin_addr));
+    send_json(player[player_id].sockfd, MSG_PASSWORD_FAIL, NULL);
+    return;
+  }
+
+  for (int i = 1; i < MAX_PLAYER; i++) {
+    if ((player[i].login == 2 || player[i].login == 3) &&
+        strncmp(player[i].name, player[player_id].name,
+                sizeof(player[i].name)) == 0) {
+      send_json(player[player_id].sockfd, MSG_DUPLICATE_LOGIN, NULL);
+      player[player_id].login = 3;
+      return;
+    }
+  }
+
+  complete_user_login(player_id, &rec);
+}
+
+/* 處理新帳號註冊請求 (MSG_CREATE_ACCOUNT) */
+static void handle_create_account(int player_id, cJSON* data) {
+  struct player_record rec;
+  if (player[player_id].login != 1 || player[player_id].name[0] == '\0') {
+    LOG_WARN("MSG_CREATE_ACCOUNT rejected: invalid state=%d player_id=%d",
+             player[player_id].login, player_id);
+    close_id(player_id);
+    return;
+  }
+  /* 防止覆寫或重複建立已存在帳號 */
+  if (user_repo_find_by_name(player[player_id].name, NULL)) {
+    LOG_WARN("MSG_CREATE_ACCOUNT rejected: user [%s] already exists",
+             player[player_id].name);
+    display_msg(player_id, "此帳號已存在!");
+    close_id(player_id);
+    return;
+  }
+  if (!add_user(player_id, player[player_id].name, j_str(data, "password"),
+                &rec)) {
+    close_id(player_id);
+    return;
+  }
+  welcome_user(player_id, &rec);
+}
+
+/* 處理玩家變更密碼請求 (MSG_CHANGE_PASSWORD) */
+static void handle_change_password(int player_id, cJSON* data) {
+  struct player_record rec;
+  if (!user_repo_find_by_name(player[player_id].name, &rec)) {
+    LOG_WARN("MSG_CHANGE_PASSWORD: user [%s] not found",
+             player[player_id].name);
+    return;
+  }
+  const char* new_hash = genpasswd(j_str(data, "new_password"));
+  if (new_hash == NULL || new_hash[0] == '\0') {
+    LOG_WARN("MSG_CHANGE_PASSWORD: invalid password for [%s]",
+             player[player_id].name);
+    return;
+  }
+  strncpy(rec.password, new_hash, sizeof(rec.password) - 1);
+  rec.password[sizeof(rec.password) - 1] = '\0';
+  if (!user_repo_save(&rec)) {
+    LOG_ERROR("MSG_CHANGE_PASSWORD: failed to save password for [%s]",
+              player[player_id].name);
+  }
+}
+
+/* 剔除重複登入的舊連線並完成新連線登入 (MSG_KILL_DUPLICATE) */
+static void handle_kill_duplicate(int player_id) {
+  struct player_record rec;
+  if (player[player_id].login != 3 ||
+      !user_repo_find_by_name(player[player_id].name, &rec)) {
+    return;
+  }
+  for (int i = 1; i < MAX_PLAYER; i++) {
+    if ((player[i].login == 2 || player[i].login == 3) && i != player_id &&
+        strncmp(player[i].name, player[player_id].name,
+                sizeof(player[i].name)) == 0) {
+      close_id(i);
+    }
+  }
+  complete_user_login(player_id, &rec);
+}
+
+/* 處理玩家加入指定桌長牌桌請求 (MSG_JOIN_TABLE) */
+static void handle_join_table(int player_id, cJSON* data) {
+  if (!verify_table_entry_funds(player_id, "加入牌桌", true)) {
+    return;
+  }
+
+  const char* leader = j_str(data, "table_leader");
+  int target_id = -1;
+  for (int i = 1; i < MAX_PLAYER; i++) {
+    if (i != player_id && player[i].login == 2 && player[i].serv &&
+        strncmp(player[i].name, leader, sizeof(player[i].name)) == 0) {
+      target_id = i;
+      break;
+    }
+  }
+
+  if (target_id < 0) {
+    cJSON* payload = cJSON_CreateObject();
+    if (payload != NULL) {
+      cJSON_AddNumberToObject(payload, "status", 1);
+      send_json(player[player_id].sockfd, MSG_JOIN_INFO, payload);
+    }
+    return;
+  }
+
+  if (player[target_id].serv >= 4) {
+    LOG_INFO("Join Table Denied: Target table [%s] is full", leader);
+    send_text_to_fd(player[player_id].sockfd, "此桌人數已滿!");
+    return;
+  }
+
+  detach_joined_table(player_id);
+  if (player[player_id].serv > 0) {
+    release_table_members(player_id);
+  }
+
+  cJSON* money_payload = cJSON_CreateObject();
+  if (money_payload != NULL) {
+    cJSON_AddNumberToObject(money_payload, "user_id", player[player_id].id);
+    cJSON_AddNumberToObject(money_payload, "money", player[player_id].money);
+    send_json(player[target_id].sockfd, MSG_UPDATE_MONEY, money_payload);
+  }
+
+  cJSON* notify_payload = cJSON_CreateObject();
+  if (notify_payload != NULL) {
+    cJSON_AddStringToObject(notify_payload, "name", player[player_id].name);
+    send_json(player[target_id].sockfd, MSG_JOIN_NOTIFY, notify_payload);
+  }
+
+  cJSON* info_payload = cJSON_CreateObject();
+  if (info_payload != NULL) {
+    cJSON_AddNumberToObject(info_payload, "status", 0);
+    cJSON_AddStringToObject(info_payload, "ip",
+                            inet_ntoa(player[target_id].addr.sin_addr));
+    cJSON_AddNumberToObject(info_payload, "port", player[target_id].port);
+    send_json(player[player_id].sockfd, MSG_JOIN_INFO, info_payload);
+  }
+
+  player[player_id].join = target_id;
+  player[player_id].serv = 0;
+  player[target_id].serv++;
+  update_player_session_status(player_id, SESSION_STATUS_WAITING,
+                               player[target_id].name);
+}
+
+/* 處理玩家建立新牌桌請求 (MSG_OPEN_TABLE) */
+static void handle_open_table(int player_id, cJSON* data) {
+  if (!verify_table_entry_funds(player_id, "開桌", false)) {
+    return;
+  }
+  player[player_id].port = j_int(data, "port");
+  detach_joined_table(player_id);
+  release_table_members(player_id);
+  player[player_id].serv = 1;
+  update_player_session_status(player_id, SESSION_STATUS_WAITING,
+                               player[player_id].name);
+}
+
+/* 檢查玩家是否具備開桌資格 (MSG_CHECK_OPEN) */
+static void handle_check_open(int player_id) {
+  if (!verify_table_entry_funds(player_id, "開桌", false)) {
+    return;
+  }
+  send_json(player[player_id].sockfd, MSG_OPEN_OK, NULL);
+}
+
+/* 處理牌局開始請求、產生對局編號並更新牌桌工作階段狀態 (MSG_GAME_START_REQ) */
+static void handle_game_start_req(int player_id) {
+  char match_id[64];
+  unsigned int ts = (unsigned int)time(NULL);
+  /* 反轉時間戳記位元組序：[0][1][2][3] -> [3][2][1][0] */
+  unsigned int rev_ts =
+      ((ts & 0x000000FFU) << 24) | ((ts & 0x0000FF00U) << 8) |
+      ((ts & 0x00FF0000U) >> 8) | ((ts & 0xFF000000U) >> 24);
+  unsigned int salt = (unsigned int)(rand() & 0xFFFF);
+
+  snprintf(match_id, sizeof(match_id), "%08X%04X", rev_ts,
+           (unsigned int)(((unsigned int)player_id ^ salt) & 0xFFFFU));
+
+  cJSON* payload = cJSON_CreateObject();
+  if (payload != NULL) {
+    cJSON_AddStringToObject(payload, "match_id", match_id);
+    send_json(player[player_id].sockfd, MSG_GAME_START_REQ, payload);
+  }
+
+  /* 將桌長及所有已加入此桌的玩家工作階段狀態更新為 PLAYING */
+  update_player_session_status(player_id, SESSION_STATUS_PLAYING,
+                               player[player_id].name);
+  for (int i = 1; i < MAX_PLAYER; i++) {
+    if (player[i].login == 2 && player[i].join == player_id) {
+      update_player_session_status(i, SESSION_STATUS_PLAYING,
+                                   player[player_id].name);
+    }
+  }
+}
+
+/* 處理桌長回報牌局勝負與金額結算 (MSG_WIN_GAME) */
+static void handle_win_game(int player_id, cJSON* data) {
+  struct player_record rec;
+  /* 僅允許目前擔任桌長 (serv > 0) 的玩家回報勝負結算 */
+  if (player[player_id].serv <= 0) {
+    LOG_WARN(
+        "MSG_WIN_GAME denied: player [%s](%d) is not a table host "
+        "(serv=%d)",
+        player[player_id].name, player_id, player[player_id].serv);
+    return;
+  }
+  int winner_id = j_int(data, "winner_id");
+  if (winner_id < 0 || !user_repo_find_by_id((unsigned int)winner_id, &rec)) {
+    LOG_WARN("MSG_WIN_GAME denied: winner_id %d not found (reported by %s)",
+             winner_id, player[player_id].name);
+    return;
+  }
+  rec.money = (long)j_double(data, "money");
+  rec.game_count++;
+  if (!user_repo_save(&rec)) {
+    LOG_ERROR("MSG_WIN_GAME: failed to save record for winner_id=%d",
+              winner_id);
+  }
+
+  LOG_INFO("Game End: Winner [%d] Money update: %ld", winner_id, rec.money);
+
+  for (int i = 1; i < MAX_PLAYER; i++) {
+    if (player[i].login == 2 && player[i].id == (unsigned int)winner_id) {
+      player[i].money = rec.money;
+      break;
+    }
+  }
+}
+
+/* 記錄對局結算資料至日誌系統 (MSG_GAME_RECORD) */
+static void handle_game_record(cJSON* data) {
+  if (data == NULL) {
+    return;
+  }
+  char* json_str = cJSON_PrintUnformatted(data);
+  if (json_str != NULL) {
+    log_game_record(json_str);
+    free(json_str);
+  }
+}
+
+/* 將 AI 決策與遊戲軌跡日誌寫入 MongoDB logs 集合 (MSG_LOG_TRACE) */
+static void handle_log_trace(cJSON* data) {
+  if (data == NULL) {
+    return;
+  }
+  char* json_str = cJSON_PrintUnformatted(data);
+  if (json_str != NULL) {
+    bson_t* doc = bson_new_from_json((const uint8_t*)json_str, -1, NULL);
+    if (doc != NULL) {
+      mongo_insert_document(MONGO_DB_NAME, MONGO_COLLECTION_LOGS, doc);
+      bson_destroy(doc);
+    }
+    free(json_str);
+  }
+}
+
+/* 處理管理員踢除指定線上玩家指令 (MSG_KICK_USER) */
+static void handle_kick_user(int player_id, cJSON* data) {
+  if (strncmp(player[player_id].name, ADMIN_USER,
+              sizeof(player[player_id].name)) != 0) {
+    return;
+  }
+  const char* target = j_str(data, "name");
+  int target_id = find_user_name(target);
+  if (target_id > 0 && target_id < MAX_PLAYER && player[target_id].login) {
+    LOG_WARN("ADMIN ACTION: [%s] kicked user [%s]", ADMIN_USER, target);
+    send_json(player[target_id].sockfd, MSG_LEAVE, NULL);
+    close_id(target_id);
+  }
+}
+
+/* 處理玩家離開牌桌（若為桌長則解散該桌並恢復成員大廳狀態）(MSG_LEAVE_TABLE_GPS) */
+static void handle_leave_table(int player_id) {
+  if (player[player_id].serv) {
+    release_table_members(player_id);
+    player[player_id].serv = 0;
+    player[player_id].join = 0;
+    update_player_session_status(player_id, SESSION_STATUS_LOBBY, NULL);
+  } else if (player[player_id].join > 0 &&
+             player[player_id].join < MAX_PLAYER) {
+    detach_joined_table(player_id);
+    update_player_session_status(player_id, SESSION_STATUS_LOBBY, NULL);
+  }
+}
+
+/* 分派單一客戶端指令封包（集中執行登入驗證與工作階段心跳節流） */
+static void dispatch_player_command(int player_id, int msg_id, cJSON* data) {
+  if (player_id < 1 || player_id >= MAX_PLAYER) {
+    return;
+  }
 
   LOG_DEBUG("Player [%s](%d) sent CMD: %d", player[player_id].name, player_id,
             msg_id);
@@ -1022,162 +1322,25 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
       player[player_id].version[sizeof(player[player_id].version) - 1] = '\0';
       break;
 
-    case MSG_LOGIN: /* 101 */ {
-      /* 僅允許尚未登入 (login == 1) 狀態設定名稱，防止已登入者冒用他人帳號 */
-      if (player[player_id].login != 1) {
-        LOG_WARN("MSG_LOGIN rejected: invalid state=%d for player_id=%d",
-                 player[player_id].login, player_id);
-        break;
-      }
-      const char* name = j_str(data, "name");
-      size_t name_len = strlen(name);
-      int invalid_name = (name_len == 0);
-      for (size_t k = 0; k < name_len; k++) {
-        unsigned char ch = (unsigned char)name[k];
-        if (ch <= 32 || ch == 127) {
-          invalid_name = 1;
-          break;
-        }
-      }
-      if (invalid_name) {
-        payload = cJSON_CreateObject();
-        cJSON_AddStringToObject(payload, "text", "Invalid username!");
-        send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
-        close_id(player_id);
-        return;
-      }
-
-      strncpy(player[player_id].name, name, sizeof(player[player_id].name) - 1);
-      player[player_id].name[sizeof(player[player_id].name) - 1] = '\0';
-
-      if (user_repo_find_by_name(player[player_id].name, NULL)) {
-        send_json(player[player_id].sockfd, MSG_LOGIN_OK, NULL);
-      } else {
-        send_json(player[player_id].sockfd, MSG_NEW_USER, NULL);
-      }
+    case MSG_LOGIN: /* 101 */
+      handle_login_request(player_id, data);
       break;
-    }
 
-    case MSG_CHECK_PASSWORD: /* 102 */ {
-      struct player_record rec;
-      if (player[player_id].login != 1 || player[player_id].name[0] == '\0') {
-        LOG_WARN("MSG_CHECK_PASSWORD rejected: invalid state=%d player_id=%d",
-                 player[player_id].login, player_id);
-        break;
-      }
-      if (user_repo_find_by_name(player[player_id].name, &rec)) {
-        if (checkpasswd(rec.password, j_str(data, "password"))) {
-          int find_duplicated = 0;
-          for (i = 1; i < MAX_PLAYER; i++) {
-            if ((player[i].login == 2 || player[i].login == 3) &&
-                strcmp(player[i].name, player[player_id].name) == 0) {
-              send_json(player[player_id].sockfd, MSG_DUPLICATE_LOGIN, NULL);
-              player[player_id].login = 3;
-              find_duplicated = 1;
-              break;
-            }
-          }
-          if (find_duplicated) {
-            break;
-          }
-
-          time(&rec.last_login_time);
-          format_login_from(player_id, rec.last_login_from,
-                            sizeof(rec.last_login_from));
-          rec.login_count++;
-          if (!user_repo_save(&rec)) {
-            LOG_ERROR("Failed to update login record for [%s]", rec.name);
-          }
-          if (check_user(player_id)) {
-            welcome_user(player_id, &rec);
-          } else {
-            close_id(player_id);
-          }
-        } else {
-          LOG_WARN("Login Failed: User [%s] from IP [%s]",
-                   player[player_id].name,
-                   inet_ntoa(player[player_id].addr.sin_addr));
-          send_json(player[player_id].sockfd, MSG_PASSWORD_FAIL, NULL);
-        }
-      } else {
-        send_json(player[player_id].sockfd, MSG_PASSWORD_FAIL, NULL);
-      }
+    case MSG_CHECK_PASSWORD: /* 102 */
+      handle_check_password(player_id, data);
       break;
-    }
 
-    case MSG_CREATE_ACCOUNT: /* 103 */ {
-      struct player_record rec;
-      if (player[player_id].login != 1 || player[player_id].name[0] == '\0') {
-        LOG_WARN("MSG_CREATE_ACCOUNT rejected: invalid state=%d player_id=%d",
-                 player[player_id].login, player_id);
-        close_id(player_id);
-        break;
-      }
-      /* 防止覆寫或重複建立已存在帳號 */
-      if (user_repo_find_by_name(player[player_id].name, NULL)) {
-        LOG_WARN("MSG_CREATE_ACCOUNT rejected: user [%s] already exists",
-                 player[player_id].name);
-        display_msg(player_id, "此帳號已存在!");
-        close_id(player_id);
-        break;
-      }
-      if (!add_user(player_id, player[player_id].name,
-                    j_str(data, "password"), &rec)) {
-        close_id(player_id);
-        break;
-      }
-      welcome_user(player_id, &rec);
+    case MSG_CREATE_ACCOUNT: /* 103 */
+      handle_create_account(player_id, data);
       break;
-    }
 
-    case MSG_CHANGE_PASSWORD: /* 104 */ {
-      struct player_record rec;
-      if (!user_repo_find_by_name(player[player_id].name, &rec)) {
-        LOG_WARN("MSG_CHANGE_PASSWORD: user [%s] not found",
-                 player[player_id].name);
-        break;
-      }
-      const char* new_hash = genpasswd(j_str(data, "new_password"));
-      if (new_hash == NULL || new_hash[0] == '\0') {
-        LOG_WARN("MSG_CHANGE_PASSWORD: invalid password for [%s]",
-                 player[player_id].name);
-        break;
-      }
-      strncpy(rec.password, new_hash, sizeof(rec.password) - 1);
-      rec.password[sizeof(rec.password) - 1] = '\0';
-      if (!user_repo_save(&rec)) {
-        LOG_ERROR("MSG_CHANGE_PASSWORD: failed to save password for [%s]",
-                  player[player_id].name);
-      }
+    case MSG_CHANGE_PASSWORD: /* 104 */
+      handle_change_password(player_id, data);
       break;
-    }
 
-    case MSG_KILL_DUPLICATE: /* 105 */ {
-      struct player_record rec;
-      if (player[player_id].login == 3 &&
-          user_repo_find_by_name(player[player_id].name, &rec)) {
-        for (i = 1; i < MAX_PLAYER; i++) {
-          if ((player[i].login == 2 || player[i].login == 3) &&
-              (i != player_id) &&
-              strcmp(player[i].name, player[player_id].name) == 0) {
-            close_id(i);
-          }
-        }
-        time(&rec.last_login_time);
-        format_login_from(player_id, rec.last_login_from,
-                          sizeof(rec.last_login_from));
-        rec.login_count++;
-        if (!user_repo_save(&rec)) {
-          LOG_ERROR("Failed to update login record for [%s]", rec.name);
-        }
-        if (check_user(player_id)) {
-          welcome_user(player_id, &rec);
-        } else {
-          close_id(player_id);
-        }
-      }
+    case MSG_KILL_DUPLICATE: /* 105 */
+      handle_kill_duplicate(player_id);
       break;
-    }
 
     case MSG_LIST_PLAYERS: /* 2 */
       list_player(player[player_id].sockfd);
@@ -1222,118 +1385,12 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
       lurker(player[player_id].sockfd);
       break;
 
-    case MSG_JOIN_TABLE: /* 11 */ {
-      if (!sync_player_money_from_db(player[player_id].name, player_id)) {
-        payload = cJSON_CreateObject();
-        cJSON_AddStringToObject(payload, "text", "查無此人");
-        send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
-        break;
-      }
-      update_client_money(player_id);
-      if (player[player_id].money <= MIN_JOIN_MONEY) {
-        LOG_INFO("Join Table Denied: Player [%s] has insufficient funds (%ld)",
-                 player[player_id].name, player[player_id].money);
-        snprintf(msg_buf, sizeof(msg_buf),
-                 "您的賭幣（%ld）不足，必須超過 %d 元才能加入牌桌",
-                 player[player_id].money, MIN_JOIN_MONEY);
-        payload = cJSON_CreateObject();
-        cJSON_AddStringToObject(payload, "text", msg_buf);
-        send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
-        break;
-      }
-      const char* leader = j_str(data, "table_leader");
-      for (i = 1; i < MAX_PLAYER; i++) {
-        if (i != player_id && player[i].login == 2 && player[i].serv) {
-          if (strcmp(player[i].name, leader) == 0) {
-            if (player[i].serv >= 4) {
-              LOG_INFO("Join Table Denied: Target table [%s] is full", leader);
-              payload = cJSON_CreateObject();
-              cJSON_AddStringToObject(payload, "text", "此桌人數已滿!");
-              send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
-              break;
-            }
-
-            if (player[player_id].join > 0 &&
-                player[player_id].join < MAX_PLAYER &&
-                player[player[player_id].join].serv > 0) {
-              player[player[player_id].join].serv--;
-            }
-            if (player[player_id].serv > 0) {
-              for (int k = 1; k < MAX_PLAYER; k++) {
-                if (player[k].join == player_id) {
-                  player[k].join = 0;
-                  update_player_session_status(k, SESSION_STATUS_LOBBY, NULL);
-                }
-              }
-            }
-
-            payload = cJSON_CreateObject();
-            cJSON_AddNumberToObject(payload, "user_id", player[player_id].id);
-            cJSON_AddNumberToObject(payload, "money", player[player_id].money);
-            send_json(player[i].sockfd, MSG_UPDATE_MONEY, payload);
-
-            payload = cJSON_CreateObject();
-            cJSON_AddStringToObject(payload, "name", player[player_id].name);
-            send_json(player[i].sockfd, MSG_JOIN_NOTIFY, payload);
-
-            payload = cJSON_CreateObject();
-            cJSON_AddNumberToObject(payload, "status", 0);
-            cJSON_AddStringToObject(payload, "ip",
-                                    inet_ntoa(player[i].addr.sin_addr));
-            cJSON_AddNumberToObject(payload, "port", player[i].port);
-            send_json(player[player_id].sockfd, MSG_JOIN_INFO, payload);
-
-            player[player_id].join = i;
-            player[player_id].serv = 0;
-            player[i].serv++;
-            update_player_session_status(player_id, SESSION_STATUS_WAITING,
-                                         player[i].name);
-            break;
-          }
-        }
-      }
-      if (i == MAX_PLAYER) {
-        payload = cJSON_CreateObject();
-        cJSON_AddNumberToObject(payload, "status", 1);
-        send_json(player[player_id].sockfd, MSG_JOIN_INFO, payload);
-      }
+    case MSG_JOIN_TABLE: /* 11 */
+      handle_join_table(player_id, data);
       break;
-    }
 
     case MSG_OPEN_TABLE: /* 12 */
-      if (!sync_player_money_from_db(player[player_id].name, player_id)) {
-        payload = cJSON_CreateObject();
-        cJSON_AddStringToObject(payload, "text", "查無此人");
-        send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
-        break;
-      }
-      update_client_money(player_id);
-      if (player[player_id].money <= MIN_JOIN_MONEY) {
-        snprintf(msg_buf, sizeof(msg_buf),
-                 "您的賭幣（%ld）不足，必須超過 %d 元才能開桌",
-                 player[player_id].money, MIN_JOIN_MONEY);
-        payload = cJSON_CreateObject();
-        cJSON_AddStringToObject(payload, "text", msg_buf);
-        send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
-        break;
-      }
-      player[player_id].port = j_int(data, "port");
-      if (player[player_id].join > 0 && player[player_id].join < MAX_PLAYER) {
-        if (player[player[player_id].join].serv > 0) {
-          player[player[player_id].join].serv--;
-        }
-        player[player_id].join = 0;
-      }
-      /* 清除原先加入此桌的玩家參照並恢復大廳狀態 */
-      for (i = 1; i < MAX_PLAYER; i++) {
-        if (player[i].join == player_id) {
-          player[i].join = 0;
-          update_player_session_status(i, SESSION_STATUS_LOBBY, NULL);
-        }
-      }
-      player[player_id].serv = 1;
-      update_player_session_status(player_id, SESSION_STATUS_WAITING,
-                                   player[player_id].name);
+      handle_open_table(player_id, data);
       break;
 
     case MSG_LIST_TABLES_FREE: /* 13 */
@@ -1341,118 +1398,28 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
       break;
 
     case MSG_CHECK_OPEN: /* 14 */
-      if (!sync_player_money_from_db(player[player_id].name, player_id)) {
-        payload = cJSON_CreateObject();
-        cJSON_AddStringToObject(payload, "text", "查無此人");
-        send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
-        break;
-      }
-      update_client_money(player_id);
-      if (player[player_id].money <= MIN_JOIN_MONEY) {
-        snprintf(msg_buf, sizeof(msg_buf),
-                 "您的賭幣（%ld）不足，必須超過 %d 元才能開桌",
-                 player[player_id].money, MIN_JOIN_MONEY);
-        payload = cJSON_CreateObject();
-        cJSON_AddStringToObject(payload, "text", msg_buf);
-        send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
-        break;
-      }
-      send_json(player[player_id].sockfd, MSG_OPEN_OK, NULL);
+      handle_check_open(player_id);
       break;
 
-    case MSG_GAME_START_REQ: /* 15 */ {
-      char match_id[64];
-      unsigned int ts = (unsigned int)time(NULL);
-      /* 反轉時間戳記位元組序：[0][1][2][3] -> [3][2][1][0] */
-      unsigned int rev_ts =
-          ((ts & 0x000000FFU) << 24) | ((ts & 0x0000FF00U) << 8) |
-          ((ts & 0x00FF0000U) >> 8) | ((ts & 0xFF000000U) >> 24);
-      unsigned int salt = (unsigned int)(rand() & 0xFFFF);
-
-      snprintf(match_id, sizeof(match_id), "%08X%04X", rev_ts,
-               (unsigned int)(((unsigned int)player_id ^ salt) & 0xFFFFU));
-
-      payload = cJSON_CreateObject();
-      cJSON_AddStringToObject(payload, "match_id", match_id);
-      send_json(player[player_id].sockfd, MSG_GAME_START_REQ, payload);
-
-      /* 將桌長及所有已加入此桌的玩家工作階段狀態更新為 PLAYING */
-      update_player_session_status(player_id, SESSION_STATUS_PLAYING,
-                                   player[player_id].name);
-      for (i = 1; i < MAX_PLAYER; i++) {
-        if (player[i].login == 2 && player[i].join == player_id) {
-          update_player_session_status(i, SESSION_STATUS_PLAYING,
-                                       player[player_id].name);
-        }
-      }
+    case MSG_GAME_START_REQ: /* 15 */
+      handle_game_start_req(player_id);
       break;
-    }
 
-    case MSG_WIN_GAME: /* 20 */ {
-      struct player_record rec;
-      /* 僅允許目前擔任桌長 (serv > 0) 的玩家回報勝負結算 */
-      if (player[player_id].serv <= 0) {
-        LOG_WARN(
-            "MSG_WIN_GAME denied: player [%s](%d) is not a table host "
-            "(serv=%d)",
-            player[player_id].name, player_id, player[player_id].serv);
-        break;
-      }
-      int winner_id = j_int(data, "winner_id");
-      if (winner_id < 0 ||
-          !user_repo_find_by_id((unsigned int)winner_id, &rec)) {
-        LOG_WARN("MSG_WIN_GAME denied: winner_id %d not found (reported by %s)",
-                 winner_id, player[player_id].name);
-        break;
-      }
-      rec.money = (long)j_double(data, "money");
-      rec.game_count++;
-      if (!user_repo_save(&rec)) {
-        LOG_ERROR("MSG_WIN_GAME: failed to save record for winner_id=%d",
-                  winner_id);
-      }
-
-      LOG_INFO("Game End: Winner [%d] Money update: %ld", winner_id, rec.money);
-
-      for (i = 1; i < MAX_PLAYER; i++) {
-        if (player[i].login == 2 && player[i].id == (unsigned int)winner_id) {
-          player[i].money = rec.money;
-          break;
-        }
-      }
+    case MSG_WIN_GAME: /* 20 */
+      handle_win_game(player_id, data);
       break;
-    }
 
     case MSG_FIND_USER: /* 21 */
       find_user(player[player_id].sockfd, j_str(data, "name"));
       break;
 
-    case MSG_GAME_RECORD: /* 900 */ {
-      if (data != NULL) {
-        char* json_str = cJSON_PrintUnformatted(data);
-        if (json_str != NULL) {
-          log_game_record(json_str);
-          free(json_str);
-        }
-      }
+    case MSG_GAME_RECORD: /* 900 */
+      handle_game_record(data);
       break;
-    }
 
-    case MSG_LOG_TRACE: /* 901: AI 軌跡日誌 */ {
-      if (data != NULL) {
-        char* json_str = cJSON_PrintUnformatted(data);
-        if (json_str != NULL) {
-          bson_t* doc =
-              bson_new_from_json((const uint8_t*)json_str, -1, NULL);
-          if (doc != NULL) {
-            mongo_insert_document(MONGO_DB_NAME, MONGO_COLLECTION_LOGS, doc);
-            bson_destroy(doc);
-          }
-          free(json_str);
-        }
-      }
+    case MSG_LOG_TRACE: /* 901 */
+      handle_log_trace(data);
       break;
-    }
 
     case MSG_LEAVE: /* 200 */
       close_id(player_id);
@@ -1462,43 +1429,17 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
       show_current_state(player_id);
       break;
 
-    case MSG_KICK_USER: /* 202 */ {
-      if (strcmp(player[player_id].name, ADMIN_USER) != 0) {
-        break;
-      }
-      const char* target = j_str(data, "name");
-      int target_id = find_user_name(target);
-      if (target_id > 0 && target_id < MAX_PLAYER && player[target_id].login) {
-        LOG_WARN("ADMIN ACTION: [%s] kicked user [%s]", ADMIN_USER, target);
-        send_json(player[target_id].sockfd, MSG_LEAVE, NULL);
-        close_id(target_id);
-      }
+    case MSG_KICK_USER: /* 202 */
+      handle_kick_user(player_id, data);
       break;
-    }
 
     case MSG_LEAVE_TABLE_GPS: /* 205 */
-      if (player[player_id].serv) {
-        for (i = 1; i < MAX_PLAYER; i++) {
-          if (player[i].join == player_id) {
-            player[i].join = 0;
-            update_player_session_status(i, SESSION_STATUS_LOBBY, NULL);
-          }
-        }
-        player[player_id].serv = 0;
-        player[player_id].join = 0;
-        update_player_session_status(player_id, SESSION_STATUS_LOBBY, NULL);
-      } else if (player[player_id].join > 0 &&
-                 player[player_id].join < MAX_PLAYER) {
-        if (player[player[player_id].join].serv > 0) {
-          player[player[player_id].join].serv--;
-        }
-        player[player_id].join = 0;
-        update_player_session_status(player_id, SESSION_STATUS_LOBBY, NULL);
-      }
+      handle_leave_table(player_id);
       break;
 
     case MSG_SHUTDOWN: /* 500 */
-      if (strcmp(player[player_id].name, ADMIN_USER) == 0) {
+      if (strncmp(player[player_id].name, ADMIN_USER,
+                  sizeof(player[player_id].name)) == 0) {
         LOG_WARN("ADMIN ACTION: [%s] initiated shutdown", ADMIN_USER);
         shutdown_server();
       }
@@ -1525,6 +1466,23 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
       }
       player[player_id].last_heartbeat = now;
     }
+  }
+}
+
+/* 讀取單一就緒客戶端的 JSON 封包並交由分派函式處理 */
+static void handle_client_readable(int player_id) {
+  int msg_id = 0;
+  cJSON* data = NULL;
+
+  if (!recv_json(player[player_id].sockfd, &msg_id, &data)) {
+    LOG_WARN("cant read code or conn closed!");
+    close_id(player_id);
+  } else {
+    dispatch_player_command(player_id, msg_id, data);
+  }
+
+  if (data != NULL) {
+    cJSON_Delete(data);
   }
 }
 
@@ -1585,17 +1543,7 @@ void gps_processing(void) {
         continue;
       }
       if (pfds[idx].revents & (POLLIN | POLLHUP)) {
-        int msg_id = 0;
-        cJSON* data = NULL;
-        if (!recv_json(player[player_id].sockfd, &msg_id, &data)) {
-          LOG_WARN("cant read code or conn closed!");
-          close_id(player_id);
-        } else {
-          handle_player_message(player_id, msg_id, data);
-        }
-        if (data != NULL) {
-          cJSON_Delete(data);
-        }
+        handle_client_readable(player_id);
       }
     }
   }
