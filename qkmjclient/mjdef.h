@@ -1,6 +1,6 @@
 #define DEFAULT_SERV_PORT 15555
 #define DEFAULT_GPS_IP "127.0.0.1"
-#define DEFAULT_GPS_PORT 7000
+#define DEFAULT_GPS_PORT 7001
 
 #ifdef SIGIOT  // Linux
 #define NON_WINDOWS 1
@@ -78,7 +78,7 @@
 #define KANG 3
 #define MAKE 4
 #define TING 5
-#define DEFAULT_MONEY 20000
+#define DEFAULT_MONEY 40000
 #define DEFAULT_BASE 500
 #define DEFAULT_TAI 200
 #define PRESS_ANY_KEY_TO_CONTINUE "請按 <ENTER> 繼續......"

@@ -212,6 +212,7 @@ void show_newcard(int sit, int type) {
       switch (type) {
         case 2:
           show_card(current_card, INDEX_X, INDEX_Y + 1, 1);
+          /* fallthrough */
         case 4:
           show_card(current_card, INDEX_X + 16 * 2 + 1, INDEX_Y + 1, 1);
           break;
@@ -598,14 +599,14 @@ void display_info() {
 int more_size = 0, more_num = 0;
 char more_buf[4096];
 int readln(int fd, char* buf, int* end_flag) {
-  int len, bytes, ch;
+  int len, bytes, ch = '\0';
 
   len = bytes = 0;
   *end_flag = 0;
   while (1) {
     if (more_num >= more_size) {
       more_size = (int)read(fd, more_buf, 1);
-      if (more_size == 0) {
+      if (more_size <= 0) {
         break;
       }
       more_num = 0;
@@ -623,7 +624,9 @@ int readln(int fd, char* buf, int* end_flag) {
       *buf++ = (char)ch;
     }
   }
-  *buf++ = (char)ch;
+  if (bytes > 0) {
+    *buf++ = (char)ch;
+  }
   *buf = '\0';
   return bytes;
 }
@@ -658,6 +661,7 @@ void display_news(int fd) {
 }
 
 void display_comment(char* comment) {
+  if (commentwin == NULL || comment == NULL) return;
   waddstr(commentwin, "\n");
   wattrset(commentwin, COLOR_PAIR(1));
   wattron(commentwin, COLOR_PAIR(1));
@@ -715,15 +719,31 @@ int intlog10(int num) {
   return (i);
 }
 
-void convert_num(char* str, int number, int digit) {
-  int i;
+/* 將數字轉換為全形字元表示，具備負數夾限與緩衝區邊界檢查 */
+void convert_num(char* str, size_t str_size, int number, int digit) {
   int tmp[10];
+  if (str == NULL || str_size == 0) return;
   str[0] = '\0';
-  for (i = digit - 1; i >= 0; i--) {
+  if (digit <= 0) return;
+  if (digit > 10) digit = 10;
+  if (number < 0) number = 0;
+
+  for (int i = digit - 1; i >= 0; i--) {
     tmp[i] = number % 10;
     number /= 10;
   }
-  for (i = 0; i < digit; i++) strcat(str, number_item[tmp[i]]);
+
+  size_t offset = 0;
+  for (int i = 0; i < digit && offset + 1 < str_size; i++) {
+    int written =
+        snprintf(str + offset, str_size - offset, "%s", number_item[tmp[i]]);
+    if (written < 0) break;
+    if ((size_t)written >= str_size - offset) {
+      offset = str_size - 1;
+      break;
+    }
+    offset += (size_t)written;
+  }
 }
 
 void show_num(int y, int x, int number, int digit) {
@@ -732,7 +752,7 @@ void show_num(int y, int x, int number, int digit) {
   wmove(stdscr, y, x);
   for (i = 0; i < digit; i++) waddstr(stdscr, "  ");
   wrefresh(stdscr);
-  convert_num(msg_buf, number, digit);
+  convert_num(msg_buf, sizeof(msg_buf), number, digit);
   wmvaddstr(stdscr, y, x, msg_buf);
   wrefresh(stdscr);
 }
@@ -787,8 +807,10 @@ void return_cursor() {
     case ASK_MODE:
     case TALK_MODE:
       reset_cursor();
-      wmove(inputwin, talk_y, talk_x);
-      wrefresh(inputwin);
+      if (inputwin != NULL) {
+        wmove(inputwin, talk_y, talk_x);
+        wrefresh(inputwin);
+      }
       break;
     case CHECK_MODE:
       wmove(stdscr, org_check_y, check_x);

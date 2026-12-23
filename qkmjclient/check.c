@@ -171,32 +171,13 @@ int check_flower(int sit, int card) {
       }
       cJSON_Delete(payload);
 
-      card = mj[card_point++];
-      show_num(2, 70, 144 - card_point - 16, 2);
+      /* 桌長補花由下一輪 action_draw_card() 摸取一張補牌，不額外消耗牌山 */
       card_owner = my_sit;
-
-      payload = cJSON_CreateObject();
-      cJSON_AddNumberToObject(payload, "sit", my_sit);
-      for (int i = 2; i < MAX_PLAYER; i++) {
-        if (player[i].in_table && i != 1)
-          send_json(player[i].sockfd, MSG_CARD_OWNER,
-                    cJSON_Duplicate(payload, 1));
-      }
-      cJSON_Delete(payload);
-
-      payload = cJSON_CreateObject();
-      cJSON_AddNumberToObject(payload, "count", card_point);
-      for (int i = 2; i < MAX_PLAYER; i++) {
-        if (player[i].in_table && i != 1)
-          send_json(player[i].sockfd, MSG_CARD_POINT,
-                    cJSON_Duplicate(payload, 1));
-      }
-      cJSON_Delete(payload);
-
       play_mode = GET_CARD;
       attron(A_REVERSE);
       show_card(10, INDEX_X + 16 * 2 + 1, INDEX_Y + 1, 1);
       attroff(A_REVERSE);
+      wrefresh(stdscr);
       return_cursor();
     }
     return 1;

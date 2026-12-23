@@ -269,10 +269,11 @@ found_two:;
   return p;
 }
 
-/* Find a valid tree and copy it to the array */
+/* 記錄有效拆牌路徑至陣列（附帶陣列邊界保護） */
 void list_path(NODEPTR p) {
+  if (comb_count[suit] >= 50 || count2 >= 10) return;
   int i = 0;
-  while (p->info[i]) {
+  while (i < 4 && p->info[i]) {
     card_component[suit][comb_count[suit]].info[count2][i] = p->info[i];
     i++;
   }
@@ -292,6 +293,8 @@ void pretrav(NODEPTR p) {
   if (p != NULL) {
     if (p->end) /* no more cards */
     {
+      /* 防止組合數超過 card_component[6][50] 上限 */
+      if (comb_count[suit] >= 50) return;
       count2 = 0;
       if (p->father != NULL) /* not the head */
       {
@@ -303,9 +306,9 @@ void pretrav(NODEPTR p) {
       }
       comb_count[suit]++;
     }
-    pretrav(p->three);
-    pretrav(p->straight);
-    pretrav(p->pair);
+    if (comb_count[suit] < 50) pretrav(p->three);
+    if (comb_count[suit] < 50) pretrav(p->straight);
+    if (comb_count[suit] < 50) pretrav(p->pair);
   }
 }
 
@@ -340,7 +343,7 @@ int check_make(int sit, int card,
         pool_buf[j + 1] = tmp;
       }
   for (i = 0; i < 5; i++) {
-    for (int j = 0; j < 20; j++) {
+    for (int j = 0; j < 50; j++) {
       card_component[i][j].type = 0;
       for (int k = 0; k < 10; k++) card_component[i][j].info[k][0] = 0;
     }
@@ -405,30 +408,36 @@ int valid_type(int type) {
     return (0);
 }
 
-/* Find the combination of the card with the highest score */
+/* 枚舉所有合法拆牌組合並計算最高台數（受限於 card_comb[20] 上限） */
 void full_check(int sit, int make_card) {
   int i, j;
   int suit_count[6], set1, set2, card;
 
   int count = 0;
-  for (i = 0; i < 5; i++) {
+  for (i = 0; i < 20; i++) {
     card_comb[i].set_count = 0;
+  }
+  for (i = 0; i < 6; i++) {
     suit_count[i] = 0;
   }
-  /* Find all valid combinations */
-  for (suit_count[0] = 0; suit_count[0] < comb_count[0]; suit_count[0]++) {
+  /* 走訪各花色有效組合，並以 count < 20 防止 card_comb 陣列溢位 */
+  for (suit_count[0] = 0; suit_count[0] < comb_count[0] && count < 20;
+       suit_count[0]++) {
     if (valid_type(card_component[0][suit_count[0]].type))
-      for (suit_count[1] = 0; suit_count[1] < comb_count[1]; suit_count[1]++) {
+      for (suit_count[1] = 0; suit_count[1] < comb_count[1] && count < 20;
+           suit_count[1]++) {
         if (valid_type(card_component[1][suit_count[1]].type))
-          for (suit_count[2] = 0; suit_count[2] < comb_count[2];
+          for (suit_count[2] = 0; suit_count[2] < comb_count[2] && count < 20;
                suit_count[2]++) {
             if (valid_type(card_component[2][suit_count[2]].type)) {
               set2 = 0;
               for (i = 0; i < 5; i++) {
                 set1 = 0;
-                while (card_component[i][suit_count[i]].info[set1][0]) {
+                while (set1 < 10 && set2 < 9 &&
+                       card_component[i][suit_count[i]].info[set1][0]) {
                   card = 0;
-                  while (card_component[i][suit_count[i]].info[set1][card]) {
+                  while (card < 4 &&
+                         card_component[i][suit_count[i]].info[set1][card]) {
                     card_comb[count].info[set2][card + 1] =
                         card_component[i][suit_count[i]].info[set1][card];
                     card++;
@@ -602,12 +611,24 @@ void check_tai4(int sit, int comb) {
     return;
   for (int i = 0; i < 30; i++) straight[i] = 0;
   for (int i = 0; i < card_comb[comb].set_count; i++) {
-    if (card_comb[comb].info[i][0] == 1) straight[card_comb[comb].info[i][1]]++;
+    if (card_comb[comb].info[i][0] == 1) {
+      int idx = (unsigned char)card_comb[comb].info[i][1];
+      if (idx < 30) straight[idx]++;
+    }
   }
   for (int i = 0; i < pool[sit].out_card_index; i++) {
-    if (pool[sit].out_card[i][0] == 7) straight[pool[sit].out_card[i][2]]++;
-    if (pool[sit].out_card[i][0] == 8) straight[pool[sit].out_card[i][1]]++;
-    if (pool[sit].out_card[i][0] == 9) straight[pool[sit].out_card[i][1]]++;
+    if (pool[sit].out_card[i][0] == 7) {
+      int idx = (unsigned char)pool[sit].out_card[i][2];
+      if (idx < 30) straight[idx]++;
+    }
+    if (pool[sit].out_card[i][0] == 8) {
+      int idx = (unsigned char)pool[sit].out_card[i][1];
+      if (idx < 30) straight[idx]++;
+    }
+    if (pool[sit].out_card[i][0] == 9) {
+      int idx = (unsigned char)pool[sit].out_card[i][1];
+      if (idx < 30) straight[idx]++;
+    }
   }
   for (int i = 0; i < 30; i++) {
     if (straight[i] >= 2) double_straight_num++;
@@ -618,6 +639,7 @@ void check_tai4(int sit, int comb) {
 
 /* 杠上開花 */
 void check_tai5(int sit, int comb) {
+  (void)sit;
   if (in_kang) card_comb[comb].tai_score[5] = tai[5].score;
 }
 
@@ -940,7 +962,7 @@ fail34:;
 
 /* 純帶麼 */
 void check_tai35(int sit, int comb) {
-  int i, exist19 = 0;
+  int i;
 
   for (i = 0; i < card_comb[comb].set_count; i++) {
     if (card_comb[comb].info[i][1] > 30) goto fail35;
@@ -984,7 +1006,7 @@ void check_tai36(int sit, int comb) {
     }
   }
   for (i = 0; i < pool[sit].out_card_index; i++) {
-    if (pool[sit].out_card[i][1] / 10 < 30) /* if 字牌 --> 檢查下一組 */
+    if (pool[sit].out_card[i][1] < 30) /* 非字牌才檢查是否皆為么九牌 */
     {
       exist19 = 1;
       if (pool[sit].out_card[i][1] % 10 != 1 &&

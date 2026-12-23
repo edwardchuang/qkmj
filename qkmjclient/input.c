@@ -15,7 +15,11 @@
 
 #include "mjdef.h"
 
+#ifdef HAVE_CJSON_CJSON_H
 #include <cjson/cJSON.h>
+#else
+#include <cJSON.h>
+#endif
 
 #include "misc.h"
 #include "protocol.h"
@@ -175,18 +179,24 @@ void action_draw_card() {
     }
     cJSON_Delete(payload);
 
-    /* get the card */
+    /* 取得新牌並處理補花 */
     process_new_card(my_sit, card);
+    if (play_mode == GET_CARD) {
+      /* 摸到花牌待補牌，略過本次槓/胡判斷 */
+      gettimeofday(&before, (struct timezone*)0);
+      return;
+    }
     clear_check_flag(my_sit);
     check_flag[my_sit][3] = check_kang(my_sit, card);
     check_flag[my_sit][4] = check_make(my_sit, card, 0);
-    in_check[1] = 0;
+    in_check[my_sit] = 0;
     for (int i = 1; i < check_number; i++) {
       if (check_flag[my_sit][i]) {
         getting_card = 1;
-        init_check_mode();
-        in_check[1] = 1;
+        in_check[my_sit] = 1;
         check_on = 1;
+        init_check_mode();
+        break;
       }
     }
     gettimeofday(&before, (struct timezone*)0);
@@ -476,8 +486,7 @@ void process_key() {
           for (int i = talk_x; i < talk_buf_count; i++)
             talk_buf[i] = talk_buf[i + 1];
           talk_buf[talk_buf_count--] = '\0';
-          strncpy(history[h_tail], talk_buf, sizeof(history[h_tail]) - 1);
-          history[h_tail][sizeof(history[h_tail]) - 1] = '\0';
+          snprintf(history[h_tail], sizeof(history[h_tail]), "%s", talk_buf);
           mvprintstr(inputwin, talk_y, talk_x, (char*)talk_buf + talk_x);
           printch(inputwin, ' ');
           return_cursor();
@@ -490,8 +499,7 @@ void process_key() {
           for (int i = talk_x; i < talk_buf_count; i++)
             talk_buf[i] = talk_buf[i + 1];
           talk_buf[talk_buf_count--] = '\0';
-          strncpy(history[h_tail], talk_buf, sizeof(history[h_tail]) - 1);
-          history[h_tail][sizeof(history[h_tail]) - 1] = '\0';
+          snprintf(history[h_tail], sizeof(history[h_tail]), "%s", talk_buf);
           mvprintstr(inputwin, talk_y, talk_x, (char*)talk_buf + talk_x);
           printch(inputwin, ' ');
           return_cursor();
@@ -501,8 +509,7 @@ void process_key() {
           switch (input_mode) {
             case TALK_MODE:
               if (talk_buf_count == 0) break;
-              strncpy(history[h_tail], talk_buf, sizeof(history[h_tail]) - 1);
-              history[h_tail][sizeof(history[h_tail]) - 1] = '\0';
+              snprintf(history[h_tail], sizeof(history[h_tail]), "%s", talk_buf);
               command_parser(talk_buf);
               h_tail = (h_tail + 1) % HISTORY_SIZE;
               history[h_tail][0] = 0;
@@ -556,8 +563,7 @@ void process_key() {
             talk_x++;
             return_cursor();
           }
-          strncpy(history[h_tail], talk_buf, sizeof(history[h_tail]) - 1);
-          history[h_tail][sizeof(history[h_tail]) - 1] = '\0';
+          snprintf(history[h_tail], sizeof(history[h_tail]), "%s", talk_buf);
           break;
       }
   }

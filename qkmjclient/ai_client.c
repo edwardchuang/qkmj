@@ -1,4 +1,5 @@
 #include "ai_client.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,12 +10,14 @@
 #include "protocol_def.h"
 
 static int ai_enabled = 0;
+static int ai_auto_mode = 0;
 static int ai_debug_enabled = 0;
 static int is_reasoning_engine = 0;
+static int curl_initialized = 0;
 static char ai_endpoint[512] = "http://localhost:8000";
 static char ai_session_id[40] = "";
 static char ai_gcp_session_name[512] = "";
-static char ai_auth_token[1024] = "";
+static char ai_auth_token[4096] = "";
 
 #define AI_LOG(...) if (ai_debug_enabled) { printf(__VA_ARGS__); }
 #define AI_ERR(...) fprintf(stderr, __VA_ARGS__)
@@ -25,6 +28,30 @@ struct memory {
 };
 
 static size_t write_callback(void *data, size_t size, size_t nmemb, void *userp);
+
+/* 不分大小寫字串比對，避免 C17 嚴格模式相依非標準 strcasecmp */
+static int ai_str_ieq(const char *a, const char *b) {
+    if (a == NULL || b == NULL) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+/* 設定 TLS 憑證與主機名稱驗證；預設啟用，僅於明確指定 AI_INSECURE_TLS=1 時停用 */
+static void ai_configure_tls(CURL *curl) {
+    const char *env_insecure = getenv("AI_INSECURE_TLS");
+    if (env_insecure != NULL && strcmp(env_insecure, "1") == 0) {
+        AI_LOG("[AI DEBUG] Warning: TLS verification disabled via AI_INSECURE_TLS=1\n");
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    } else {
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    }
+}
 
 static void ai_refresh_token() {
     if (!is_reasoning_engine) return;
@@ -62,9 +89,9 @@ static void ai_refresh_token() {
     if (chunk.response) free(chunk.response);
 }
 
-// Helper to log to server (MongoDB)
+/* 傳送 AI 追蹤日誌至 GPS 伺服器 (MongoDB) */
 static void ai_send_log_to_server(const char* type, cJSON* req, cJSON* resp, const char* err) {
-    if (!ai_session_id[0]) return;
+    if (!ai_session_id[0] || gps_sockfd <= 0) return;
 
     cJSON *log = cJSON_CreateObject();
     cJSON_AddStringToObject(log, "level", "ai_trace");
@@ -99,15 +126,10 @@ static size_t write_callback(void *data, size_t size, size_t nmemb, void *userp)
   return realsize;
 }
 
-static size_t registration_write_callback(void *data, size_t size, size_t nmemb, void *userp) {
-    size_t realsize = size * nmemb;
-    AI_LOG("[AI DEBUG] Registration Response: %.*s\n", (int)realsize, (char*)data);
-    return realsize;
-}
-
 static void generate_session_id() {
     srand((unsigned int)time(NULL) ^ (unsigned int)rand());
-    sprintf(ai_session_id, "%04x%04x-%04x-%04x-%04x-%04x%04x%04x",
+    snprintf(ai_session_id, sizeof(ai_session_id),
+        "%04x%04x-%04x-%04x-%04x-%04x%04x%04x",
         rand() & 0xFFFF, rand() & 0xFFFF,
         rand() & 0xFFFF,
         ((rand() & 0x0FFF) | 0x4000), // Version 4
@@ -188,7 +210,8 @@ static int ai_register_session() {
             // Also strip query parameters like ?alt=sse for the registration call.
             char *sq = strstr(url, ":streamQuery");
             if (sq) {
-                sprintf(sq, ":query");
+                size_t remaining = sizeof(url) - (size_t)(sq - url);
+                snprintf(sq, remaining, ":query");
             } else {
                 // Ensure it has :query if it's missing (GCP requirement for method dispatch)
                 if (strstr(url, ":query") == NULL) {
@@ -205,7 +228,7 @@ static int ai_register_session() {
         }
 
         if (is_reasoning_engine && ai_auth_token[0]) {
-            char auth_hdr[1100];
+            char auth_hdr[4200];
             snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", ai_auth_token);
             headers = curl_slist_append(headers, auth_hdr);
         }
@@ -232,9 +255,7 @@ static int ai_register_session() {
 
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&chunk);
-        
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        ai_configure_tls(curl);
 
         show_ai_thinking();
         res = curl_easy_perform(curl);
@@ -248,18 +269,19 @@ static int ai_register_session() {
 
         if (res == CURLE_OK && response_code >= 200 && response_code < 300) {
             if (is_reasoning_engine) {
-                cJSON *json = cJSON_Parse(chunk.response);
+                cJSON *json = chunk.response ? cJSON_Parse(chunk.response) : NULL;
                 if (json) {
                     // Agent Engine returns the session resource name in the "output" field
                     cJSON *output = cJSON_GetObjectItem(json, "output");
                     if (cJSON_IsString(output)) {
                         strncpy(ai_gcp_session_name, output->valuestring, sizeof(ai_gcp_session_name) - 1);
+                        ai_gcp_session_name[sizeof(ai_gcp_session_name) - 1] = '\0';
                         success = 1;
                         AI_LOG("[AI DEBUG] Agent Engine Session Created: %s\n", ai_gcp_session_name);
                     } else if (cJSON_IsObject(output)) {
                         // Some reasoning engines might return an object with a session ID
                         char *obj_str = cJSON_PrintUnformatted(output);
-                        AI_LOG("[AI DEBUG] Agent Engine returned object output: %s\n", obj_str);
+                        AI_LOG("[AI DEBUG] Agent Engine returned object output: %s\n", obj_str ? obj_str : "(null)");
                         
                         cJSON *sid = cJSON_GetObjectItem(output, "session_id");
                         if (!sid) sid = cJSON_GetObjectItem(output, "session");
@@ -267,22 +289,24 @@ static int ai_register_session() {
                         
                         if (sid && cJSON_IsString(sid)) {
                             strncpy(ai_gcp_session_name, sid->valuestring, sizeof(ai_gcp_session_name) - 1);
+                            ai_gcp_session_name[sizeof(ai_gcp_session_name) - 1] = '\0';
                             success = 1;
                             AI_LOG("[AI DEBUG] Session name extracted from object: %s\n", ai_gcp_session_name);
-                        } else {
+                        } else if (obj_str) {
                             // Fallback: use the whole object string as the session name if it fits
                             strncpy(ai_gcp_session_name, obj_str, sizeof(ai_gcp_session_name) - 1);
+                            ai_gcp_session_name[sizeof(ai_gcp_session_name) - 1] = '\0';
                             success = 1; 
                         }
-                        free(obj_str);
+                        if (obj_str) free(obj_str);
                     } else {
                         AI_ERR("[AI ERROR] Agent Engine response missing string/object 'output' field\n");
-                        AI_LOG("[AI DEBUG] Full Response: %s\n", chunk.response);
+                        AI_LOG("[AI DEBUG] Full Response: %s\n", chunk.response ? chunk.response : "(empty)");
                     }
                     cJSON_Delete(json);
                 } else {
                     AI_ERR("[AI ERROR] Failed to parse Agent Engine JSON response\n");
-                    AI_LOG("[AI DEBUG] Raw Response: %s\n", chunk.response);
+                    AI_LOG("[AI DEBUG] Raw Response: %s\n", chunk.response ? chunk.response : "(empty)");
                 }
             } else {
                 success = 1;
@@ -353,7 +377,8 @@ void ai_init() {
             is_reasoning_engine = 1;
         }
     } else {
-        strcpy(ai_endpoint, "http://localhost:8000");
+        strncpy(ai_endpoint, "http://localhost:8000", sizeof(ai_endpoint) - 1);
+        ai_endpoint[sizeof(ai_endpoint) - 1] = '\0';
     }
 
     if (env_token) {
@@ -361,9 +386,8 @@ void ai_init() {
         ai_auth_token[sizeof(ai_auth_token) - 1] = '\0';
     }
     
-    if (env_debug && (strcmp(env_debug, "1") == 0 || strcasecmp(env_debug, "true") == 0)) {
-        ai_debug_enabled = 1;
-    }
+    ai_debug_enabled =
+        (env_debug && (strcmp(env_debug, "1") == 0 || ai_str_ieq(env_debug, "true"))) ? 1 : 0;
     
     if (is_reasoning_engine) {
         ai_refresh_token();
@@ -373,16 +397,27 @@ void ai_init() {
     if (is_reasoning_engine) AI_LOG("[AI DEBUG] Mode: Reasoning Engine\n");
     if (ai_auth_token[0]) AI_LOG("[AI DEBUG] Auth Token: Loaded\n");
 
-    curl_global_init(CURL_GLOBAL_ALL);
+    if (!curl_initialized) {
+        curl_global_init(CURL_GLOBAL_ALL);
+        curl_initialized = 1;
+    }
 
-    if (env_mode && strcmp(env_mode, "auto") == 0) {
+    /* 僅記錄自動模式旗標，待登入與介面初始化完成後再由 ai_maybe_auto_enable() 啟用 */
+    ai_auto_mode = (env_mode && strcmp(env_mode, "auto") == 0) ? 1 : 0;
+}
+
+void ai_maybe_auto_enable(void) {
+    if (ai_auto_mode && !ai_enabled) {
         AI_LOG("[AI DEBUG] Auto mode detected. Enabling AI...\n");
-        ai_set_enabled(1); // Use setter to trigger session ID generation and registration
+        ai_set_enabled(1);
     }
 }
 
 void ai_cleanup() {
-    curl_global_cleanup();
+    if (curl_initialized) {
+        curl_global_cleanup();
+        curl_initialized = 0;
+    }
 }
 
 int ai_is_enabled() {
@@ -717,7 +752,7 @@ ai_decision_t ai_get_decision(ai_phase_t phase, int card, int from_seat) {
 
         headers = curl_slist_append(headers, "Content-Type: application/json");
         if (is_reasoning_engine && ai_auth_token[0]) {
-            char auth_hdr[1100];
+            char auth_hdr[4200];
             snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", ai_auth_token);
             headers = curl_slist_append(headers, auth_hdr);
         }
@@ -727,9 +762,7 @@ ai_decision_t ai_get_decision(ai_phase_t phase, int card, int from_seat) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, final_payload);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&chunk);
-        // SSL verification off for localhost
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        ai_configure_tls(curl);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L); // 60s timeout per attempt
 
         show_ai_thinking();
@@ -755,7 +788,7 @@ ai_decision_t ai_get_decision(ai_phase_t phase, int card, int from_seat) {
                     headers = NULL;
                     headers = curl_slist_append(headers, "Content-Type: application/json");
                     if (ai_auth_token[0]) {
-                        char auth_hdr[1100];
+                        char auth_hdr[4200];
                         snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", ai_auth_token);
                         headers = curl_slist_append(headers, auth_hdr);
                     }

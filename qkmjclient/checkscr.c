@@ -10,7 +10,11 @@
 
 #include "mjdef.h"
 
+#ifdef HAVE_CJSON_CJSON_H
 #include <cjson/cJSON.h>
+#else
+#include <cJSON.h>
+#endif
 
 #include "ai_client.h"
 #include "protocol.h"
@@ -98,10 +102,7 @@ void init_check_mode() {
 }
 
 void process_make(int sit, int card) {
-  char msg_buf[80];
   long change_money[5];
-  cJSON *root, *cards, *player_node, *card_array, *out_card_array,
-      *out_card_group, *moneys_array, *money_node;
   cJSON* payload;
   int sendlog = 1;
   char tai_buf[1024];
@@ -147,7 +148,7 @@ void process_make(int sit, int card) {
       /* Record tai for log */
       if (in_serv && sendlog == 1) {
         char tmp_tai[100];
-        snprintf(tmp_tai, sizeof(tmp_tai), "%s::%d;;", tai[i].name,
+        snprintf(tmp_tai, sizeof(tmp_tai), "%.19s::%d;;", tai[i].name,
                  card_comb[max_index].tai_score[i]);
         strncat(tai_buf, tmp_tai, sizeof(tai_buf) - strlen(tai_buf) - 1);
       }
@@ -172,7 +173,7 @@ void process_make(int sit, int card) {
     /* Record tai for log (Fix for missing consecutive dealer score) */
     if (in_serv && sendlog == 1) {
       char tmp_tai[100];
-      snprintf(tmp_tai, sizeof(tmp_tai), "%s::%d;;", tai[52].name,
+      snprintf(tmp_tai, sizeof(tmp_tai), "%.19s::%d;;", tai[52].name,
                card_comb[max_index].tai_score[52]);
       strncat(tai_buf, tmp_tai, sizeof(tai_buf) - strlen(tai_buf) - 1);
     }
@@ -295,13 +296,13 @@ void process_make(int sit, int card) {
 }
 
 void process_epk(int check) {
-  char card1, card2, card3;
+  char card1 = 0, card2 = 0, card3 = 0;
   cJSON *payload, *cards;
 
   switch (check) {
     case 2:
       play_mode = THROW_CARD;
-      for (int i = 0; i < pool[my_sit].num; i++) {
+      for (int i = 0; i < pool[my_sit].num - 1; i++) {
         if (pool[my_sit].card[i] == current_card) {
           pool[my_sit].card[i] = pool[my_sit].card[pool[my_sit].num - 1];
           pool[my_sit].card[i + 1] = pool[my_sit].card[pool[my_sit].num - 2];
@@ -315,11 +316,12 @@ void process_epk(int check) {
       break;
     case 3:
     case 11:
-      for (int i = 0; i < pool[my_sit].num; i++) {
+      for (int i = 0; i < pool[my_sit].num - 2; i++) {
         if (pool[my_sit].card[i] == current_card) {
           pool[my_sit].card[i] = pool[my_sit].card[pool[my_sit].num - 1];
           pool[my_sit].card[i + 1] = pool[my_sit].card[pool[my_sit].num - 2];
           pool[my_sit].card[i + 2] = pool[my_sit].card[pool[my_sit].num - 3];
+          break;
         }
       }
       card1 = (char)current_card;
@@ -340,8 +342,9 @@ void process_epk(int check) {
             pool[my_sit].out_card[i][2] == current_card)
           break;
       }
-      pool[my_sit].out_card[i][0] = 12;
+      /* 先檢查是否找到對應碰牌，避免越界寫入 out_card */
       if (i == pool[my_sit].out_card_index) break;
+      pool[my_sit].out_card[i][0] = 12;
       card1 = card2 = card3 = (char)current_card;
       draw_epk(my_id, check, card1, card2, card3);
       play_mode = GET_CARD;
@@ -350,12 +353,16 @@ void process_epk(int check) {
       attroff(A_REVERSE);
       break;
     }
-    case 7:
+    case 7: {
       play_mode = THROW_CARD;
-      pool[my_sit].card[search_card(my_sit, current_card + 1)] =
-          pool[my_sit].card[pool[my_sit].num - 1];
-      pool[my_sit].card[search_card(my_sit, current_card + 2)] =
-          pool[my_sit].card[pool[my_sit].num - 2];
+      int idx1 = search_card(my_sit, current_card + 1);
+      if (idx1 >= 0) {
+        pool[my_sit].card[idx1] = pool[my_sit].card[pool[my_sit].num - 1];
+      }
+      int idx2 = search_card(my_sit, current_card + 2);
+      if (idx2 >= 0) {
+        pool[my_sit].card[idx2] = pool[my_sit].card[pool[my_sit].num - 2];
+      }
       card1 = (char)(current_card + 1);
       card2 = (char)current_card;
       card3 = (char)(current_card + 2);
@@ -363,12 +370,17 @@ void process_epk(int check) {
       pool[my_sit].num -= 3;
       sort_card(1);
       break;
-    case 8:
+    }
+    case 8: {
       play_mode = THROW_CARD;
-      pool[my_sit].card[search_card(my_sit, current_card - 1)] =
-          pool[my_sit].card[pool[my_sit].num - 1];
-      pool[my_sit].card[search_card(my_sit, current_card + 1)] =
-          pool[my_sit].card[pool[my_sit].num - 2];
+      int idx1 = search_card(my_sit, current_card - 1);
+      if (idx1 >= 0) {
+        pool[my_sit].card[idx1] = pool[my_sit].card[pool[my_sit].num - 1];
+      }
+      int idx2 = search_card(my_sit, current_card + 1);
+      if (idx2 >= 0) {
+        pool[my_sit].card[idx2] = pool[my_sit].card[pool[my_sit].num - 2];
+      }
       card1 = (char)(current_card - 1);
       card2 = (char)current_card;
       card3 = (char)(current_card + 1);
@@ -376,12 +388,17 @@ void process_epk(int check) {
       pool[my_sit].num -= 3;
       sort_card(1);
       break;
-    case 9:
+    }
+    case 9: {
       play_mode = THROW_CARD;
-      pool[my_sit].card[search_card(my_sit, current_card - 1)] =
-          pool[my_sit].card[pool[my_sit].num - 1];
-      pool[my_sit].card[search_card(my_sit, current_card - 2)] =
-          pool[my_sit].card[pool[my_sit].num - 2];
+      int idx1 = search_card(my_sit, current_card - 1);
+      if (idx1 >= 0) {
+        pool[my_sit].card[idx1] = pool[my_sit].card[pool[my_sit].num - 1];
+      }
+      int idx2 = search_card(my_sit, current_card - 2);
+      if (idx2 >= 0) {
+        pool[my_sit].card[idx2] = pool[my_sit].card[pool[my_sit].num - 2];
+      }
       card1 = (char)(current_card - 2);
       card2 = (char)current_card;
       card3 = (char)(current_card - 1);
@@ -389,6 +406,7 @@ void process_epk(int check) {
       pool[my_sit].num -= 3;
       sort_card(1);
       break;
+    }
   }
   if (check != 12) {
     if (pool[my_sit].out_card_index < 10) {
@@ -441,9 +459,11 @@ void process_epk(int check) {
   return_cursor();
 }
 
-/*  Draw eat,pong or kang */
+/*  繪製吃、碰、槓牌面 */
 void draw_epk(int id, int kind, int card1, int card2, int card3) {
+  if (id < 0 || id >= MAX_PLAYER) return;
   int sit = player[id].sit;
+  if (sit < 1 || sit > 4) return;
   beep1();
 
   if (kind == KANG || kind == 11 || kind == 12) in_kang = 1;
@@ -455,6 +475,7 @@ void draw_epk(int id, int kind, int card1, int card2, int card3) {
           pool[sit].out_card[i][2] == card2)
         break;
     }
+    if (i == pool[sit].out_card_index) return;
     attron(A_REVERSE);
     switch ((sit - my_sit + 4) % 4) {
       case 0:
@@ -564,6 +585,9 @@ void draw_epk(int id, int kind, int card1, int card2, int card3) {
 
 void draw_flower(int sit, int card) {
   char msg_buf[80];
+
+  /* 驗證座位與花牌編號邊界，防止記憶體越界寫入 */
+  if (sit < 1 || sit > 4 || card < 51 || card > 58) return;
 
   attron(A_BOLD);
   in_kang = 1;

@@ -1,7 +1,11 @@
 #ifndef AI_CLIENT_H
 #define AI_CLIENT_H
 
+#ifdef HAVE_CJSON_CJSON_H
 #include <cjson/cJSON.h>
+#else
+#include <cJSON.h>
+#endif
 
 // AI Action Types
 typedef enum {
@@ -28,9 +32,14 @@ typedef enum {
 } ai_phase_t;
 
 /**
- * @brief Initialize the AI client (CURL).
+ * @brief Initialize the AI client (CURL and environment configuration).
  */
 void ai_init();
+
+/**
+ * @brief 若環境變數設定 AI_MODE=auto，於登入與介面就緒後延遲啟用 AI 模式。
+ */
+void ai_maybe_auto_enable(void);
 
 /**
  * @brief Cleanup the AI client.

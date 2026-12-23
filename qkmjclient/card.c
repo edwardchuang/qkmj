@@ -1,13 +1,13 @@
+/* 定義 _XOPEN_SOURCE 以取得 drand48 與 srand48 宣告（必須置於 stdlib.h 之前） */
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 500
+#endif
+
 #include <stdlib.h>
 #include <time.h>
 
 #include "mjdef.h"
 #include "qkmj.h"
-
-// Define _XOPEN_SOURCE for drand48 and srand48 if not already defined by compiler flags
-#ifndef _XOPEN_SOURCE
-#define _XOPEN_SOURCE 500
-#endif
 
 int card_num = 144;
 const char all_card[150] = {

@@ -252,7 +252,7 @@ void draw_title();
 void find_point(int pos);
 void send_talk_line(char* talk);
 int intlog10(int num);
-void convert_num(char* str, int number, int digit);
+void convert_num(char* str, size_t str_size, int number, int digit);
 void redraw_screen();
 void reset_cursor();
 void mvwgetstring(WINDOW* win, int y, int x, int max_len,

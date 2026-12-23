@@ -12,7 +12,11 @@
 #include "qkmj.h"
 #include "ai_client.h"
 
+#ifdef HAVE_CJSON_CJSON_H
 #include <cjson/cJSON.h>
+#else
+#include <cJSON.h>
+#endif
 #include "protocol_def.h"
 #include "protocol.h"
 
@@ -20,7 +24,7 @@
 int my_getch();
 
 void send_game_log(const char* action, int card, cJSON* extra) {
-  if (current_match_id[0] == '\0') return;
+  if (current_match_id[0] == '\0' || gps_sockfd <= 0) return;
 
   cJSON* log = cJSON_CreateObject();
   cJSON_AddStringToObject(log, "level", "game_trace");
@@ -107,11 +111,10 @@ void mvwgetstring(WINDOW* win, int y, int x, int max_len,
                   unsigned char* str_buf, int mode) {
   int ch;
   unsigned char ch_buf[2];
-  int org_x, org_y;
+  int org_x;
 
   keypad(win, TRUE);
   meta(win, TRUE);
-  org_y = y;
   org_x = x;
   wmvaddstr(win, y, x, (char*)str_buf);
   wrefresh(win);

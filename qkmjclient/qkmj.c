@@ -1,3 +1,7 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -42,7 +46,7 @@ void display_local_ips() {
 
     if (getnameinfo(ifa->ifa_addr, sizeof(struct sockaddr_in), host, NI_MAXHOST,
                     NULL, 0, NI_NUMERICHOST) == 0) {
-      snprintf(msg, sizeof(msg), "本機 IP (%s): %s", ifa->ifa_name, host);
+      snprintf(msg, sizeof(msg), "本機 IP (%.32s): %.64s", ifa->ifa_name, host);
       display_comment(msg);
     }
   }
@@ -112,7 +116,7 @@ int eat_x, eat_y;
 int card_count = 0;
 int card_point;
 int card_index;
-int gps_sockfd, serv_sockfd = -1, table_sockfd = -1;
+int gps_sockfd = -1, serv_sockfd = -1, table_sockfd = -1;
 int in_serv, in_join;
 char talk_buf[255] = "\0";
 int talk_buf_count = 0;
@@ -244,11 +248,13 @@ void throw_card(int card) {
 
 void send_one_card(int id) {
   char card;
-  char sit;
+  int sit;
   int i;
   cJSON *payload;
 
-  sit=(char)player[id].sit;
+  if (id < 0 || id >= MAX_PLAYER) return;
+  sit = player[id].sit;
+  if (sit < 1 || sit > 4) return;
   card = mj[card_point++];
   current_card = card;
   pool[sit].card[pool[sit].num] = card;
@@ -498,7 +504,7 @@ void open_deal() {
   }
   cJSON_Delete(payload);
 
-  wmvaddstr(stdscr, 2, 64, sit_name[pool[my_sit].door_wind]);
+  wmvaddstr(stdscr, 2, 64, sit_name[(unsigned char)pool[my_sit].door_wind]);
   if (!table[turn]) turn = next_turn(turn);
   card_owner = turn;
   
@@ -624,10 +630,10 @@ void open_deal() {
       getting_card = 1;
       in_check[turn] = 1;
       check_on = 1;
-      if (in_serv) {
+      if (turn == my_sit) {
         init_check_mode();
-      } else {
-        /* 501 MSG_CHECK_CARD */
+      } else if (table[turn] > 0 && table[turn] < MAX_PLAYER) {
+        /* 501 MSG_CHECK_CARD: 通知非桌長莊家可暗槓或天胡 */
         payload = cJSON_CreateObject();
         cJSON_AddNumberToObject(payload, "eat", 0);
         cJSON_AddNumberToObject(payload, "pong", 0);
@@ -635,6 +641,7 @@ void open_deal() {
         cJSON_AddNumberToObject(payload, "win", check_flag[turn][4]);
         send_json(player[table[turn]].sockfd, MSG_CHECK_CARD, payload);
       }
+      break;
     }
   }
   
@@ -665,7 +672,7 @@ void open_deal() {
 void err(char* errmsg) { display_comment(errmsg); }
 
 void init_variable() {
-  int i, j;
+  int i;
 
   my_name[0] = 0;
   my_pass[0] = 0;
@@ -721,11 +728,7 @@ void clear_variable() {
 void gps() {
   int status;
   int i;
-  int key;
-  int msg_id;
-  int userfd;
   char msg_buf[255];
-  char buf[128];
   char ans_buf[255];
   cJSON *payload;
 
@@ -740,8 +743,8 @@ void gps() {
     fprintf(stderr, "無法連往 QKMJ Server %s:%d\n", GPS_IP, GPS_PORT);
     exit(1);
   }
-  snprintf(msg_buf, sizeof(msg_buf), 
-           "歡迎來到 QKMJ 休閑麻將 Ver %c.%2s AI (Build: %s)", QKMJ_VERSION[0],
+  snprintf(msg_buf, sizeof(msg_buf),
+           "歡迎來到 QKMJ 休閒麻將 Ver %c.%2s AI (Build: %s)", QKMJ_VERSION[0],
            QKMJ_VERSION + 1, GIT_HASH);
   display_comment(msg_buf);
   display_comment("原作者 sywu (吳先祐 Shian-Yow Wu) ");
@@ -779,7 +782,6 @@ void gps() {
 
   strncpy((char*)my_name, ans_buf, sizeof(my_name) - 1);
   my_name[sizeof(my_name) - 1] = '\0';
-  nfds = getdtablesize();
 
   FD_ZERO(&afds);
   FD_SET(gps_sockfd, &afds);
@@ -853,17 +855,14 @@ void gps() {
         ai_decision_t dec = ai_get_decision(AI_PHASE_DISCARD, current_card, 0);
         if (dec.action == AI_ACTION_DISCARD) {
             int idx = -1;
-            // Search in hand (cards 0 to num-1)
-            for(i=0; i<pool[my_sit].num; i++) {
-                if(pool[my_sit].card[i] == dec.card) { 
-                    idx = i; 
-                    break; 
+            /* 搜尋目前手牌 (0 .. num - 1) */
+            for (i = 0; i < pool[my_sit].num; i++) {
+                if (pool[my_sit].card[i] == dec.card) {
+                    idx = i;
+                    break;
                 }
             }
-            // If not found, check if it's the new card (which might be at index `num` or `current_item`?)
-            // In qkmj, when we get a card, it is at `pool[my_sit].card[pool[my_sit].num]`.
-            // But `pool[my_sit].num` is usually 16. The 17th card is at index 16.
-            // `process_new_card` puts it there.
+            /* 若不在既有手牌中，檢查剛摸入的新牌 (索引為 pool[my_sit].num) */
             if (idx == -1 && pool[my_sit].card[pool[my_sit].num] == dec.card) {
                 idx = pool[my_sit].num;
             }
@@ -871,7 +870,15 @@ void gps() {
             if (idx != -1) {
                 current_item = idx;
                 action_throw_card(idx);
+            } else {
+                /* 防止 AI 回傳非法牌導致 0.1 秒無窮重試迴圈 */
+                display_comment("AI 回傳手牌中不存在的牌，已自動切換為手動模式。");
+                ai_set_enabled(0);
             }
+        } else if (ai_is_enabled()) {
+            /* 出牌階段收到非出牌動作時關閉 AI，避免重複呼叫 API */
+            display_comment("AI 回傳無效的出牌動作，已自動切換為手動模式。");
+            ai_set_enabled(0);
         }
     }
 
@@ -946,33 +953,42 @@ void gps() {
           }
         }
       }
-      /* Waiting for signals from each sit */
+      /* 等待所有玩家按鍵確認進入下一局 */
       if (waiting) {
+        bool all_ready = true;
         for (i = 1; i <= 4; i++) {
-          if (table[i] && !wait_hit[i]) goto continue_waiting;
+          if (table[i] && !wait_hit[i]) {
+            all_ready = false;
+            break;
+          }
         }
-        waiting = 0;
-        /* Broadcast 290 MSG_NEW_ROUND */
-        for (i = 2; i < MAX_PLAYER; i++) {
+        if (all_ready) {
+          waiting = 0;
+          /* Broadcast 290 MSG_NEW_ROUND */
+          for (i = 2; i < MAX_PLAYER; i++) {
             if (player[i].in_table && i != 1) {
-                send_json(player[i].sockfd, MSG_NEW_ROUND, NULL);
+              send_json(player[i].sockfd, MSG_NEW_ROUND, NULL);
             }
+          }
+          opening();
+          open_deal();
         }
-        opening();
-        open_deal();
       }
-    continue_waiting:;
-      /* Process the cards */
+      /* 檢查是否仍有玩家處於吃/碰/槓/胡回應階段 */
       if (check_on) {
-        /* find if there are still player in check */
+        bool any_in_check = false;
         for (i = 1; i <= 4; i++) {
-          if (table[i] && in_check[i]) goto still_in_check;
+          if (table[i] && in_check[i]) {
+            any_in_check = true;
+            break;
+          }
         }
-        check_on = 0;
-        next_player_on = 1;
-        send_card_on = 1;
-        compare_check();
-      still_in_check:;
+        if (!any_in_check) {
+          check_on = 0;
+          next_player_on = 1;
+          send_card_on = 1;
+          compare_check();
+        }
       }
       if (next_player_request && next_player_on) {
         if (144 - card_point <= 16) {
@@ -1033,8 +1049,9 @@ void gps() {
         int msg_id_val = 0;
         cJSON *data = NULL;
         if (!recv_json(table_sockfd, &msg_id_val, &data)) {
-          close(table_sockfd);
           FD_CLR(table_sockfd, &afds);
+          close(table_sockfd);
+          table_sockfd = -1;
           in_join = 0;
           input_mode = TALK_MODE;
           init_global_screen();
@@ -1055,13 +1072,17 @@ void read_qkmjrc() {
   char event[80];
   char* str1;
   char rc_name[255];
-  char *env_path = getenv("QKMJRC_PATH");
+  const char* env_path = getenv("QKMJRC_PATH");
 
-  if (env_path && strlen(env_path) > 0) {
-      strncpy(rc_name, env_path, sizeof(rc_name) - 1);
-      rc_name[sizeof(rc_name) - 1] = '\0';
+  if (env_path != NULL && env_path[0] != '\0') {
+    strncpy(rc_name, env_path, sizeof(rc_name) - 1);
+    rc_name[sizeof(rc_name) - 1] = '\0';
   } else {
-      snprintf(rc_name, sizeof(rc_name), "%s/%s", getenv("HOME"), QKMJRC);
+    const char* home = getenv("HOME");
+    if (home == NULL || home[0] == '\0') {
+      return;
+    }
+    snprintf(rc_name, sizeof(rc_name), "%s/%s", home, QKMJRC);
   }
 
   printf("Loading configuration from: %s\n", rc_name);
@@ -1069,6 +1090,7 @@ void read_qkmjrc() {
   if ((qkmjrc_fp = fopen(rc_name, "r")) != NULL) {
     while (fgets(msg_buf, 80, qkmjrc_fp) != NULL) {
       Tokenize(msg_buf);
+      if (narg == 0) continue;
       my_strupr(event, (char*)cmd_argv[1]);
       if (strcmp(event, "LOGIN") == 0) {
         if (narg > 1) {
@@ -1093,9 +1115,13 @@ void read_qkmjrc() {
       } else if (strcmp(event, "NOTE") == 0) {
         if (narg > 1) {
           str1 = strtok(msg_buf, " \n\t\r");
-          str1 = strtok(NULL, "\n\t\r");
-          strncpy((char*)my_note, str1, sizeof(my_note) - 1);
-          my_note[sizeof(my_note) - 1] = '\0';
+          if (str1 != NULL) {
+            str1 = strtok(NULL, "\n\t\r");
+          }
+          if (str1 != NULL) {
+            strncpy((char*)my_note, str1, sizeof(my_note) - 1);
+            my_note[sizeof(my_note) - 1] = '\0';
+          }
         }
       } else if (strcmp(event, "BASE_VALUE") == 0) {
         if (narg > 1) {
@@ -1118,6 +1144,11 @@ void read_qkmjrc() {
   }
 }
 
+static void handle_exit_signal(int sig) {
+  (void)sig;
+  leave();
+}
+
 int main(int argc, char** argv) {
 #ifdef DEBUG
   printf("Ready for debugger. PID: %d\n", getpid());
@@ -1138,16 +1169,16 @@ int main(int argc, char** argv) {
   nonl();
   clear();
 #ifdef SIGIOT
-  signal(SIGINT, (void (*)(int))leave);
-  signal(SIGIOT, (void (*)(int))leave);
-  signal(SIGPIPE, (void (*)(int))leave);
+  signal(SIGINT, handle_exit_signal);
+  signal(SIGIOT, handle_exit_signal);
+  signal(SIGPIPE, handle_exit_signal);
 #endif
-  ai_init();
   init_variable();
   strncpy(GPS_IP, DEFAULT_GPS_IP, sizeof(GPS_IP) - 1);
   GPS_IP[sizeof(GPS_IP) - 1] = '\0';
   GPS_PORT = DEFAULT_GPS_PORT;
   read_qkmjrc();
+  ai_init();
   if (argc >= 3) {
     strncpy(GPS_IP, argv[1], sizeof(GPS_IP) - 1);
     GPS_IP[sizeof(GPS_IP) - 1] = '\0';
