@@ -1,4 +1,8 @@
-google-adk>=1.22.0
-google-adk[eval]
-google-cloud-aiplatform[adk,agent_engines]>=1.133
+# QKMJ AI Agent 核心執行期相依套件 (Runtime dependencies)
+google-adk>=1.25.0
+google-cloud-aiplatform[adk,agent_engines]>=1.133.0
 google-genai>=1.57.0
+pydantic>=2.10.0
+
+# ADK 評測工具相依套件 (Evaluation dependencies for `adk eval`)
+google-adk[eval]>=1.25.0

@@ -147,15 +147,26 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          if [ -f agent/requirements.txt ]; then pip install -r agent/requirements.txt; fi
-          pip install pytest google-adk
+          pip install -r agent/requirements.txt pytest
+
+      - name: Resolve Git Hash
+        run: |
+          SHORT_HASH="$(git rev-parse --short=7 HEAD 2>/dev/null || echo "${GITHUB_SHA:0:7}")"
+          echo "GIT_HASH=${SHORT_HASH}" >> "$GITHUB_ENV"
+          echo "Resolved GIT_HASH=${SHORT_HASH}"
+
+      - name: Run Agent Unit Tests
+        run: pytest agent/tests -v
+
+      - name: Validate Deployment Plan (Dry Run)
+        run: python -m agent.deploy --dry-run
 
       - name: Google Auth
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && env.HAS_GCP_SECRET == 'true'
@@ -168,13 +179,16 @@ jobs:
       - name: Set up Cloud SDK
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && env.HAS_GCP_SECRET == 'true'
         uses: google-github-actions/setup-gcloud@v2
-        with:
-          install_components: 'alpha'
 
       - name: Run Agent Evaluations
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && env.HAS_GCP_SECRET == 'true'
+        env:
+          GOOGLE_GENAI_USE_VERTEXAI: "TRUE"
+          GOOGLE_CLOUD_PROJECT: ${{ secrets.GCP_PROJECT_ID }}
+          GOOGLE_CLOUD_LOCATION: "global"
+          GIT_HASH: ${{ env.GIT_HASH }}
         run: |
-          adk eval agent agent/sample/*.json --config_file_path=agent/eval_config.json
+          adk eval agent agent/sample/*.evalset.json --config_file_path=agent/eval_config.json --print_detailed_results
 
       - name: Deploy to Agent Engine
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && env.HAS_GCP_SECRET == 'true'
@@ -182,6 +196,8 @@ jobs:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
           GCP_REGION: ${{ env.GCP_REGION }}
           GCS_STAGING_BUCKET: ${{ secrets.GCS_STAGING_BUCKET }}
+          GIT_HASH: ${{ env.GIT_HASH }}
+          AGENT_ENGINE_RESOURCE_NAME: ${{ vars.AGENT_ENGINE_RESOURCE_NAME || secrets.AGENT_ENGINE_RESOURCE_NAME }}
         run: |
-          echo "Deploying qk_agent to Agent Engine..."
-          python agent/deploy.py
+          echo "Deploying QK_Agent (${GIT_HASH}) to Vertex AI Agent Engine..."
+          python -m agent.deploy
