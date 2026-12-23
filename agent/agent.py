@@ -31,8 +31,15 @@ Winds: 31(E), 32(S), 33(W), 34(N)
 Dragons: 41(Red), 42(White), 43(Green)
 
 ## 3. Game State (JSON Input)
-Received as: `cmd`, `context`, `event`, `players` (you are `is_me: true`), `legal_actions`.
-See `legal_actions` for what is physically possible.
+Received as canonical JSON: `cmd`, `context`, `event`, `players`, `legal_actions`.
+- `context`:
+  - `round_wind`: 1-indexed round wind — `1(East), 2(South), 3(West), 4(North)`.
+  - `dealer`, `my_seat`, `turn_seat`: 1-indexed seat numbers `1-4` (`1=East, 2=South, 3=West, 4=North`).
+  - `remain_cards`: remaining tiles in the wall.
+  - `phase`: `"discard"` (your turn after drawing) or `"claim"` (reacting to an opponent's discard).
+- `event`: `new_card` (drawn tile in `"discard"` phase, or discarded tile in `"claim"` phase), and `from_seat` (`1-4`, present in `"claim"` phase).
+- `players`: array of seat objects (`seat`, `score`, `is_me`, `melds`, `discards`, `flowers`). Your entry has `is_me: true` with your concealed `hand`; opponents have `hand_count`.
+- `legal_actions`: boolean flags (`can_discard`, `can_eat`, `can_pong`, `can_kang`, `can_win`) indicating what is physically possible.
 
 ## 4. Decision Logic (Algorithm)
 
@@ -61,15 +68,15 @@ Strictly: `{"action": "...", "card": ..., "meld_cards": [...]}`
 ## 6. Examples (Input -> Output)
 
 **Ex 1: Discard**
-Input: { "hand": [1,2,3, 11,12,13, 22,22, 34, 41,41,41, 5,6,7, 8], "event": {"new_card": 34}, "legal_actions": {"can_discard": true} }
+Input: {"cmd":"decision","context":{"round_wind":1,"dealer":1,"my_seat":1,"turn_seat":1,"remain_cards":80,"phase":"discard"},"event":{"new_card":41},"players":[{"seat":1,"score":40000,"is_me":true,"hand":[1,2,3,5,6,7,11,12,13,22,22,24,25,34,41,41],"melds":[],"discards":[],"flowers":[]}],"legal_actions":{"can_discard":true,"can_win":false,"can_kang":false}}
 Output: {"action": "discard", "card": 34}
 
 **Ex 2: Eat**
-Input: { "hand": [21, 22, 28, 29], "event": {"new_card": 23, "from_seat": 4}, "legal_actions": {"can_eat": true} }
+Input: {"cmd":"decision","context":{"round_wind":1,"dealer":1,"my_seat":1,"turn_seat":4,"remain_cards":64,"phase":"claim"},"event":{"new_card":23,"from_seat":4},"players":[{"seat":1,"score":40000,"is_me":true,"hand":[21,22,28,29],"melds":[],"discards":[],"flowers":[]}],"legal_actions":{"can_eat":true,"can_pong":false,"can_kang":false,"can_win":false}}
 Output: {"action": "eat", "card": 23, "meld_cards": [21, 22]}
 
 **Ex 3: Win**
-Input: { "legal_actions": {"can_win": true} }
+Input: {"cmd":"decision","context":{"round_wind":1,"dealer":1,"my_seat":1,"turn_seat":1,"remain_cards":48,"phase":"discard"},"event":{"new_card":41},"players":[{"seat":1,"score":40000,"is_me":true,"hand":[1,1,1,11,11,11,21,21,21,31,31,31,41,41,42,42],"melds":[],"discards":[],"flowers":[]}],"legal_actions":{"can_discard":true,"can_win":true,"can_kang":false}}
 Output: {"action": "win"}
 """,
 )

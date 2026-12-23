@@ -11,7 +11,7 @@
           "user_content": {
             "parts": [
               {
-                "text": "{ \"hand\": [1,1,1, 11,11,11, 21,21,21, 31,31,31, 41,41, 42,42], \"event\": {\"new_card\": 41, \"type\": \"draw\"}, \"legal_actions\": {\"can_win\": true, \"can_discard\": true} }"
+                "text": "{\"cmd\":\"decision\",\"user_id\":\"user\",\"context\":{\"round_wind\":1,\"dealer\":1,\"my_seat\":1,\"turn_seat\":1,\"remain_cards\":48,\"phase\":\"discard\"},\"event\":{\"new_card\":41},\"players\":[{\"seat\":1,\"score\":40000,\"is_me\":true,\"hand\":[1,1,1,11,11,11,21,21,21,31,31,31,41,41,42,42],\"melds\":[],\"discards\":[],\"flowers\":[]},{\"seat\":2,\"score\":40000,\"is_me\":false,\"hand_count\":16,\"melds\":[],\"discards\":[],\"flowers\":[]},{\"seat\":3,\"score\":40000,\"is_me\":false,\"hand_count\":16,\"melds\":[],\"discards\":[],\"flowers\":[]},{\"seat\":4,\"score\":40000,\"is_me\":false,\"hand_count\":16,\"melds\":[],\"discards\":[],\"flowers\":[]}],\"legal_actions\":{\"can_discard\":true,\"can_win\":true,\"can_kang\":false}}"
               }
             ],
             "role": "user"
