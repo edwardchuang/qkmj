@@ -1,59 +1,190 @@
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
+#include <wchar.h>
 
-#include "mjdef.h"
-#include "qkmj.h"
-#include "protocol_def.h"
 #include "ai_client.h"
+#include "mjdef.h"
+#include "protocol_def.h"
+#include "qkmj.h"
 
 void draw_global_screen();
 void draw_playing_screen();
 
-void set_color(int fore, int back) {
-  wrefresh(stdscr);
-  if (color) {
-    fprintf(stdout, "\033[%d;%dm", fore, back);
-    fflush(stdout);
+/* 延遲初始化 ncursesw 標準前景配色對 1..7（黑色背景） */
+static void ensure_color_pairs_initialized(void) {
+  static bool initialized = false;
+  if (initialized) return;
+  if (!has_colors()) {
+    initialized = true;
+    return;
   }
+  init_pair(1, COLOR_WHITE, COLOR_BLACK);
+  init_pair(2, COLOR_RED, COLOR_BLACK);
+  init_pair(3, COLOR_GREEN, COLOR_BLACK);
+  init_pair(4, COLOR_YELLOW, COLOR_BLACK);
+  init_pair(5, COLOR_BLUE, COLOR_BLACK);
+  init_pair(6, COLOR_MAGENTA, COLOR_BLACK);
+  init_pair(7, COLOR_CYAN, COLOR_BLACK);
+  initialized = true;
 }
 
+/* 計算 UTF-8 字元的實際位元組長度（避免越過字串結尾或截斷多位元組字元） */
+static size_t utf8_char_len(const char* s) {
+  if (s == NULL || s[0] == '\0') return 0;
+  unsigned char c = (unsigned char)s[0];
+  size_t expected = 1;
+  if ((c & 0x80) == 0x00) {
+    expected = 1;
+  } else if ((c & 0xE0) == 0xC0) {
+    expected = 2;
+  } else if ((c & 0xF0) == 0xE0) {
+    expected = 3;
+  } else if ((c & 0xF8) == 0xF0) {
+    expected = 4;
+  } else {
+    return 1; /* 非法前導位元組，安全退回 1 位元組 */
+  }
+  for (size_t i = 1; i < expected; i++) {
+    if (s[i] == '\0' || (((unsigned char)s[i] & 0xC0) != 0x80)) {
+      return i;
+    }
+  }
+  return expected;
+}
+
+/* 計算 UTF-8 字串在終端機上的實際顯示欄寬（失敗時安全退回位元組長度） */
+static int utf8_display_width(const char* str) {
+  if (str == NULL || str[0] == '\0') return 0;
+  size_t byte_len = strlen(str);
+  size_t wlen = mbstowcs(NULL, str, 0);
+  if (wlen == (size_t)-1) {
+    return (int)byte_len;
+  }
+
+  wchar_t stack_buf[256];
+  wchar_t* wbuf = stack_buf;
+  if (wlen + 1 > sizeof(stack_buf) / sizeof(stack_buf[0])) {
+    wbuf = (wchar_t*)malloc((wlen + 1) * sizeof(wchar_t));
+    if (wbuf == NULL) {
+      return (int)byte_len;
+    }
+  }
+
+  size_t converted = mbstowcs(wbuf, str, wlen + 1);
+  int width = -1;
+  if (converted != (size_t)-1) {
+    width = wcswidth(wbuf, converted);
+  }
+  if (wbuf != stack_buf) {
+    free(wbuf);
+  }
+  return (width >= 0) ? width : (int)byte_len;
+}
+
+/* 使用 ncursesw 色彩對設定 stdscr 前景顏色（取代直接輸出 ANSI 跳脫序列） */
+void set_color(int fore, int back) {
+  (void)back;
+  if (!color || stdscr == NULL) return;
+  ensure_color_pairs_initialized();
+  if (!has_colors()) return;
+
+  int pair = 1; /* 預設白色前景 */
+  switch (fore) {
+    case 31:
+      pair = 2; /* 紅色 */
+      break;
+    case 32:
+      pair = 3; /* 綠色 */
+      break;
+    case 33:
+      pair = 4; /* 黃色 */
+      break;
+    case 34:
+      pair = 5; /* 藍色 */
+      break;
+    case 35:
+      pair = 6; /* 洋紅 */
+      break;
+    case 36:
+      pair = 7; /* 青色 */
+      break;
+    case 37:
+    default:
+      pair = 1; /* 白色 */
+      break;
+  }
+  /* 先清除既有色彩位元再套用新配色對，保留粗體與反白等屬性 */
+  wattroff(stdscr, A_COLOR);
+  wattron(stdscr, COLOR_PAIR(pair));
+}
+
+/* 使用 ncursesw 屬性控制 stdscr 顯示模式（取代直接輸出 ANSI 跳脫序列） */
 void set_mode(int mode) {
-  wrefresh(stdscr);
-  if (color) {
-    printf("\033[%dm", mode);
-    fflush(stdout);
+  if (!color || stdscr == NULL) return;
+  switch (mode) {
+    case 0:
+      wattroff(stdscr, A_BOLD);
+      wattrset(stdscr, A_NORMAL);
+      break;
+    case 1:
+      wattron(stdscr, A_BOLD);
+      break;
+    case 4:
+      wattron(stdscr, A_UNDERLINE);
+      break;
+    case 5:
+      wattron(stdscr, A_BLINK);
+      break;
+    case 7:
+      wattron(stdscr, A_REVERSE);
+      break;
+    default:
+      break;
   }
 }
 
 void mvprintstr(WINDOW* win, int y, int x, char* msg) {
+  if (win == NULL || msg == NULL) return;
   wmove(win, y, x);
   printstr(win, msg);
 }
 
+/* 將完整 UTF-8 字串直接交由 ncursesw 渲染，避免逐位元組輸出破壞多位元組字元 */
 void printstr(WINDOW* win, char* str) {
-  int len = (int)strlen(str);
-  for (int i = 0; i < len; i++) {
-    printch(win, str[i]);
-  }
+  if (win == NULL || str == NULL) return;
+  waddstr(win, str);
 }
 
 void printch(WINDOW* win, char ch) {
-  char msg[3];
+  if (win == NULL) return;
+  char msg[2];
   msg[0] = ch;
   msg[1] = '\0';
   waddstr(win, msg);
 }
 
 void mvprintch(WINDOW* win, int y, int x, char ch) {
+  if (win == NULL) return;
   wmove(win, y, x);
   printch(win, ch);
 }
@@ -61,6 +192,10 @@ void mvprintch(WINDOW* win, int y, int x, char ch) {
 void clear_screen_area(int ymin, int xmin, int height, int width) {
   char line_buf[255];
 
+  if (stdscr == NULL || height <= 0 || width <= 0) return;
+  if (width >= (int)sizeof(line_buf)) {
+    width = (int)sizeof(line_buf) - 1;
+  }
   for (int i = 0; i < width; i++) line_buf[i] = ' ';
   line_buf[width] = '\0';
   for (int i = 0; i < height; i++) {
@@ -70,34 +205,44 @@ void clear_screen_area(int ymin, int xmin, int height, int width) {
 }
 
 void clear_input_line() {
-  werase(inputwin);
   talk_x = 0;
-  wmove(inputwin, 0, talk_x);
   talk_buf_count = 0;
   talk_buf[0] = '\0';
+  if (inputwin == NULL) return;
+  werase(inputwin);
+  wmove(inputwin, 0, talk_x);
   wrefresh(inputwin);
 }
 
 void wait_a_key(char* msg) {
   int ch;
-  werase(inputwin);
-  wmvaddstr(inputwin, 0, 0, msg);
-  wrefresh(inputwin);
+  if (inputwin != NULL) {
+    werase(inputwin);
+    if (msg != NULL) {
+      wmvaddstr(inputwin, 0, 0, msg);
+    }
+    wrefresh(inputwin);
+  }
   beep1();
   do {
     ch = my_getch();
   } while (ch != KEY_ENTER && ch != ENTER);
-  werase(inputwin);
-  mvwaddstr(inputwin, 0, 0, talk_buf);
-  wrefresh(inputwin);
+  if (inputwin != NULL) {
+    werase(inputwin);
+    mvwaddstr(inputwin, 0, 0, talk_buf);
+    wrefresh(inputwin);
+  }
 }
 
+/* 顯示 UTF-8 提示字串並依實際視覺欄寬定位輸入起點 */
 void ask_question(char* question, char* answer, int ans_len, int type) {
+  if (inputwin == NULL || question == NULL || answer == NULL) return;
   werase(inputwin);
   wmvaddstr(inputwin, 0, 0, question);
   wrefresh(inputwin);
-  mvwgetstring(inputwin, 0, (int)strlen(question), ans_len,
-               (unsigned char*)answer, type);
+  int prompt_width = utf8_display_width(question);
+  mvwgetstring(inputwin, 0, prompt_width, ans_len, (unsigned char*)answer,
+               type);
   werase(inputwin);
   wmvaddstr(inputwin, 0, 0, talk_buf);
   wrefresh(inputwin);
@@ -270,12 +415,12 @@ void show_newcard(int sit, int type) {
   }
 }
 
-/* Show cards on the screen. */
-/* type   0: row             */
-/* type   1: column          */
+/* 在畫面上顯示麻將牌面（type 0: 橫排，type 1: 直排上下拆字） */
 void show_card(int card, int x, int y, int type) {
-  char card1[5];
-  char card2[5];
+  char card1[8];
+  char card2[8];
+
+  if (stdscr == NULL || card < 0 || card >= 100) return;
 
   reset_cursor();
   mvwaddstr(stdscr, y, x, "  ");
@@ -299,19 +444,32 @@ void show_card(int card, int x, int y, int type) {
     set_color(35, 40);
   }
   if (type == 1) {
-    if (mj_item[card][0] == ' ') {
+    const char* item = mj_item[card];
+    if (item[0] == ' ') {
       snprintf(card1, sizeof(card1), "  ");
       snprintf(card2, sizeof(card2), "  ");
     } else {
-      strncpy(card1, mj_item[card], 3);
-      card1[3] = '\0';
-      strncpy(card2, mj_item[card] + 3, 3);
-      card2[3] = '\0';
+      /* 依實際 UTF-8 字元邊界拆分為上下兩個字元 */
+      size_t len1 = utf8_char_len(item);
+      if (len1 >= sizeof(card1)) len1 = sizeof(card1) - 1;
+      if (len1 > 0) {
+        memmove(card1, item, len1);
+      }
+      card1[len1] = '\0';
+
+      const char* second = item + len1;
+      size_t len2 = utf8_char_len(second);
+      if (len2 >= sizeof(card2)) len2 = sizeof(card2) - 1;
+      if (len2 > 0) {
+        memmove(card2, second, len2);
+      }
+      card2[len2] = '\0';
     }
     mvwaddstr(stdscr, y, x, card1);
     mvwaddstr(stdscr, y + 1, x, card2);
-  } else
+  } else {
     mvwaddstr(stdscr, y, x, mj_item[card]);
+  }
   wrefresh(stdscr);
   set_color(37, 40);
   set_mode(0);
@@ -347,14 +505,23 @@ void init_playing_screen() {
   comment_up = 19;
   comment_bottom = 22;
   comment_y = 19;
+  /* 重建 commentwin 前先釋放舊視窗，避免 ncurses 視窗資源外洩 */
+  if (commentwin != NULL) {
+    delwin(commentwin);
+    commentwin = NULL;
+  }
   commentwin =
       newwin(comment_bottom - comment_up + 1,
              comment_right - comment_left + 1, comment_up, comment_left);
-  scrollok(commentwin, TRUE);
+  if (commentwin != NULL) {
+    scrollok(commentwin, TRUE);
+  }
   screen_mode = PLAYING_SCREEN_MODE;
   draw_playing_screen();
-  wmove(inputwin, talk_y, talk_x);
-  wrefresh(inputwin);
+  if (inputwin != NULL) {
+    wmove(inputwin, talk_y, talk_x);
+    wrefresh(inputwin);
+  }
 }
 
 void init_global_screen() {
@@ -369,34 +536,44 @@ void init_global_screen() {
   talk_buf_count = 0;
   talk_buf[0] = '\0';
   screen_mode = GLOBAL_SCREEN_MODE;
+  /* 重建 commentwin 前先釋放舊視窗，並直接使用既有 global_win 避免重複 newwin */
+  if (commentwin != NULL) {
+    delwin(commentwin);
+    commentwin = NULL;
+  }
   commentwin = newwin(22, 74, 0, 2);
-  scrollok(commentwin, TRUE);
-  inputwin = newwin(1, talk_right - talk_left, org_talk_y, talk_left);
+  if (commentwin != NULL) {
+    scrollok(commentwin, TRUE);
+  }
+  inputwin = global_win;
   draw_global_screen();
   input_mode = TALK_MODE;
   talk_left = 11;
-  inputwin = global_win;
   wmvaddstr(stdscr, 23, 2, "【對話】");
   return_cursor();
 }
 
+/* 繪製牌桌外框（使用標準 UTF-8 框線轉角並依框線欄寬對齊水平線段） */
 void draw_table() {
-  int x, y;
-
-  wmvaddstr(stdscr, 4, 10, "□");
-  for (x = 13; x <= 45; x += 2) {
-    waddstr(stdscr, "─");
+  int step = wcwidth(L'\u2500');
+  if (step != 1 && step != 2) {
+    step = 2;
   }
-  waddstr(stdscr, "□");
-  for (y = 5; y <= 12; y++) {
+
+  wmvaddstr(stdscr, 4, 10, "┌");
+  for (int x = 10 + step; x <= 46 - step; x += step) {
+    wmvaddstr(stdscr, 4, x, "─");
+  }
+  wmvaddstr(stdscr, 4, 46, "┐");
+  for (int y = 5; y <= 12; y++) {
     wmvaddstr(stdscr, y, 10, "│");
     wmvaddstr(stdscr, y, 46, "│");
   }
-  wmvaddstr(stdscr, 13, 10, "□");
-  for (x = 12; x <= 44; x += 2) {
-    waddstr(stdscr, "─");
+  wmvaddstr(stdscr, 13, 10, "└");
+  for (int x = 10 + step; x <= 46 - step; x += step) {
+    wmvaddstr(stdscr, 13, x, "─");
   }
-  waddstr(stdscr, "□");
+  wmvaddstr(stdscr, 13, 46, "┘");
 }
 
 void draw_global_screen() {
@@ -453,8 +630,10 @@ void draw_playing_screen() {
   wmvaddstr(stdscr, 20, 64, "┌  ┐");
   wmvaddstr(stdscr, 22, 64, "└  ┘");
   wrefresh(stdscr);
-  wmove(inputwin, talk_y, talk_x);
-  wrefresh(inputwin);
+  if (inputwin != NULL) {
+    wmove(inputwin, talk_y, talk_x);
+    wrefresh(inputwin);
+  }
 }
 
 void find_point(int pos) {
@@ -496,7 +675,7 @@ void display_point(int current_turn) {
 
 void display_time(int sit) {
   char msg_buf[255];
-  char pos;
+  int pos;
   int min, sec;
 
   pos = (sit - my_sit + 4) % 4;
@@ -592,92 +771,29 @@ void display_info() {
   }
 
   wrefresh(stdscr);
-  wmove(inputwin, talk_y, talk_x);
-  wrefresh(inputwin);
-}
-
-int more_size = 0, more_num = 0;
-char more_buf[4096];
-int readln(int fd, char* buf, int* end_flag) {
-  int len, bytes, ch = '\0';
-
-  len = bytes = 0;
-  *end_flag = 0;
-  while (1) {
-    if (more_num >= more_size) {
-      more_size = (int)read(fd, more_buf, 1);
-      if (more_size <= 0) {
-        break;
-      }
-      more_num = 0;
-    }
-    ch = more_buf[more_num++];
-    bytes++;
-    if (ch == '\n' || len >= 74) {
-      break;
-    } else if (ch == '\0') {
-      *end_flag = 1;
-      *buf = '\0';
-      return bytes;
-    } else {
-      len++;
-      *buf++ = (char)ch;
-    }
+  if (inputwin != NULL) {
+    wmove(inputwin, talk_y, talk_x);
+    wrefresh(inputwin);
   }
-  if (bytes > 0) {
-    *buf++ = (char)ch;
-  }
-  *buf = '\0';
-  return bytes;
-}
-
-void display_news(int fd) {
-  char buf[256];
-  int line_count;
-  int end_flag;
-  WINDOW* news_win;
-
-  line_count = 0;
-  news_win = newwin(22, 74, 0, 2);
-  wclear(news_win);
-  wmove(news_win, 0, 0);
-  while (readln(fd, buf, &end_flag)) {
-    if (end_flag == 1) break;
-    if (line_count == 22) {
-      wrefresh(news_win);
-      wait_a_key("請按 <ENTER> 至下一頁......");
-      line_count = 0;
-      wclear(news_win);
-      wmove(news_win, 0, 0);
-    }
-    printstr(news_win, buf);
-    wrefresh(news_win);
-    line_count++;
-  }
-  wrefresh(news_win);
-  wait_a_key("請按 <ENTER> 繼續.......");
-  delwin(news_win);
-  redraw_screen();
 }
 
 void display_comment(char* comment) {
   if (commentwin == NULL || comment == NULL) return;
+  ensure_color_pairs_initialized();
   waddstr(commentwin, "\n");
   wattrset(commentwin, COLOR_PAIR(1));
-  wattron(commentwin, COLOR_PAIR(1));
   printstr(commentwin, comment);
   wrefresh(commentwin);
   return_cursor();
 }
 
-void send_talk_line(char* talk)  // User Talks
-{
+void send_talk_line(char* talk) {
   char comment[255];
   cJSON* payload;
   int i;
 
-  snprintf(comment, sizeof(comment), "<%s> ", my_name);
-  strncat(comment, talk, sizeof(comment) - strlen(comment) - 1);
+  if (talk == NULL) return;
+  snprintf(comment, sizeof(comment), "<%s> %s", (const char*)my_name, talk);
   display_comment(comment);
 
   /* 102 MSG_ACTION_CHAT */
@@ -790,10 +906,14 @@ void show_cardmsg(int sit, int card) {
 void redraw_screen() {
   clearok(stdscr, TRUE);
   wrefresh(stdscr);
-  touchwin(commentwin);
-  wrefresh(commentwin);
-  touchwin(inputwin);
-  wrefresh(inputwin);
+  if (commentwin != NULL) {
+    touchwin(commentwin);
+    wrefresh(commentwin);
+  }
+  if (inputwin != NULL) {
+    touchwin(inputwin);
+    wrefresh(inputwin);
+  }
   return_cursor();
 }
 
