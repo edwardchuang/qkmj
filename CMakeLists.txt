@@ -316,6 +316,7 @@ if(BUILD_TESTING)
     FetchContent_MakeAvailable(googletest)
 
     enable_testing()
+    find_package(Threads REQUIRED)
 
     # AI 用戶端單元測試
     add_executable(test_ai
@@ -404,4 +405,40 @@ if(BUILD_TESTING)
     )
 
     add_test(NAME LoggingTest COMMAND test_logging)
+
+    # 共用協定層單元測試
+    add_executable(test_protocol
+        tests/test_protocol.cpp
+    )
+
+    target_link_libraries(test_protocol PRIVATE
+        qkmj_project_options
+        qkmj_common
+        GTest::gtest_main
+        Threads::Threads
+    )
+
+    add_test(NAME ProtocolTest COMMAND test_protocol)
+
+    # 麻將核心規則與台數計算單元測試
+    add_executable(test_mahjong_rules
+        tests/test_mahjong_rules.cpp
+        tests/mock_qkmj.c
+        qkmjclient/chkmake.c
+        qkmjclient/check.c
+    )
+
+    target_include_directories(test_mahjong_rules PRIVATE
+        ${CMAKE_SOURCE_DIR}/qkmjclient
+    )
+
+    target_link_libraries(test_mahjong_rules PRIVATE
+        qkmj_project_options
+        qkmj_common
+        qkmj_curses_headers
+        GTest::gtest_main
+        ${MATH_LIB}
+    )
+
+    add_test(NAME MahjongRulesTest COMMAND test_mahjong_rules)
 endif()
