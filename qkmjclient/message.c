@@ -2,13 +2,14 @@
 #include <ctype.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "mjdef.h"
@@ -36,13 +37,368 @@ static double j_double(cJSON* json, const char* name) {
   return item ? item->valuedouble : 0.0;
 }
 
+/* 廣播 JSON 封包給桌內所有非 exclude_id 的連線玩家（不接管 payload 所有權） */
+static void broadcast_table_json(int exclude_id, int msg_id, cJSON* payload) {
+  for (int i = 2; i < MAX_PLAYER; i++) {
+    if (player[i].in_table && i != exclude_id) {
+      cJSON* copy = (payload != NULL) ? cJSON_Duplicate(payload, 1) : NULL;
+      if (payload != NULL && copy == NULL) continue;
+      send_json(player[i].sockfd, msg_id, copy);
+    }
+  }
+}
+
+/* 處理新使用者註冊確認與密碼建立流程 (5 MSG_NEW_USER) */
+static void handle_new_user_prompt(void) {
+  char ans_buf[255];
+  char ans_buf1[255];
+
+  ans_buf[0] = '\0';
+  ask_question("看來你是個新朋友, 你要使用這個名稱嗎？(y/N)：", ans_buf, 1, 1);
+  if (ans_buf[0] == 'y' || ans_buf[0] == 'Y') {
+    ans_buf[0] = '\0';
+    ask_question("請輸入你的密碼：", ans_buf, 8, 0);
+    ans_buf1[0] = '\0';
+    ask_question("請再輸入一次確認：", ans_buf1, 8, 0);
+    ans_buf[8] = '\0';
+    ans_buf1[8] = '\0';
+    while (1) {
+      if (strncmp(ans_buf, ans_buf1, sizeof(ans_buf)) == 0) {
+        cJSON* payload = cJSON_CreateObject();
+        cJSON_AddStringToObject(payload, "password", ans_buf);
+        send_json(gps_sockfd, MSG_CREATE_ACCOUNT, payload);
+
+        strncpy((char*)my_pass, ans_buf, sizeof(my_pass) - 1);
+        my_pass[sizeof(my_pass) - 1] = '\0';
+        break;
+      }
+      ans_buf[0] = '\0';
+      ask_question("兩次密碼不同! 請重新輸入你的密碼：", ans_buf, 8, 0);
+      ans_buf1[0] = '\0';
+      ask_question("請再輸入一次確認：", ans_buf1, 8, 0);
+      ans_buf[8] = '\0';
+      ans_buf1[8] = '\0';
+    }
+  } else {
+    do {
+      ans_buf[0] = '\0';
+      ask_question("請重新輸入你的名稱：", ans_buf, 10, 1);
+    } while (ans_buf[0] == '\0');
+    ans_buf[10] = '\0';
+
+    cJSON* payload = cJSON_CreateObject();
+    cJSON_AddStringToObject(payload, "name", ans_buf);
+    send_json(gps_sockfd, MSG_LOGIN, payload);
+
+    strncpy((char*)my_name, ans_buf, sizeof(my_name) - 1);
+    my_name[sizeof(my_name) - 1] = '\0';
+  }
+}
+
+/* 處理 GPS 核准開桌後的本地牌桌伺服器初始化 (12 MSG_OPEN_OK) */
+static void handle_open_table_ok(void) {
+  init_serv_socket();
+  if (serv_sockfd < 0) {
+    send_gps_line("無法建立牌桌伺服器，請稍後再試。");
+    return;
+  }
+
+  cJSON* payload = cJSON_CreateObject();
+  cJSON_AddNumberToObject(payload, "port", SERV_PORT - 1);
+  send_json(gps_sockfd, MSG_OPEN_TABLE, payload);
+
+  my_id = 1;
+  in_serv = 1;
+  on_seat = 0;
+  player_in_table = 1;
+  player[1].sit = 1;
+  player[1].money = my_money;
+  player[1].id = my_gps_id;
+  strncpy(player[1].name, (char*)my_name, sizeof(player[1].name) - 1);
+  player[1].name[sizeof(player[1].name) - 1] = '\0';
+  player[1].in_table = 1;
+  my_sit = 1;
+  for (int i = 0; i <= 4; i++) table[i] = 0;
+  table[1] = 1;
+  if (player_in_table == PLAYER_NUM) {
+    init_playing_screen();
+    opening();
+    open_deal();
+  }
+  send_gps_line("您已建立新桌，目前人數1人，可使用 /who 查詢本桌清單");
+  send_gps_line("如要關桌請輸入 /Leave (/L) 踢除使用者請用 /Kick ");
+  send_gps_line("請用 /Note <附註> 設定附註，其他人查詢空桌時將可參考。");
+}
+
+/* 處理 GPS 回傳本局 match_id 並通知全桌開局 (15 MSG_GAME_START_REQ) */
+static void handle_game_start_response(cJSON* data) {
+  strncpy(current_match_id, j_str(data, "match_id"),
+          sizeof(current_match_id) - 1);
+  current_match_id[sizeof(current_match_id) - 1] = '\0';
+  move_serial = 0;
+
+  /* 廣播 match_id 給桌內所有玩家 (320 MSG_MATCH_ID) */
+  cJSON* payload = cJSON_CreateObject();
+  cJSON_AddStringToObject(payload, "match_id", current_match_id);
+  broadcast_table_json(1, MSG_MATCH_ID, payload);
+  cJSON_Delete(payload);
+
+  /* 切換至對局畫面並開始發牌 */
+  init_playing_screen();
+  broadcast_table_json(1, MSG_INIT_SCREEN, NULL);
+  opening();
+  open_deal();
+}
+
+/* 將吃/碰/槓副露寫入指定座位的 out_card 紀錄；成功套用回傳 true */
+static bool apply_epk_meld_to_pool(int sit, int type, const int cards[3]) {
+  if (sit < 1 || sit > 4) return false;
+  if (type == 12) { /* 加槓：升級既有碰牌紀錄 */
+    for (int i = 0; i < pool[sit].out_card_index; i++) {
+      if (pool[sit].out_card[i][0] == 2 &&
+          pool[sit].out_card[i][1] == cards[0]) {
+        pool[sit].out_card[i][0] = 12;
+        pool[sit].out_card[i][4] = (char)cards[0];
+        pool[sit].out_card[i][5] = 0;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (pool[sit].out_card_index >= 10) return false;
+  int idx = pool[sit].out_card_index;
+  for (int i = 0; i <= 3; i++) {
+    pool[sit].out_card[idx][i] = 0;
+  }
+  pool[sit].out_card[idx][0] = (char)type;
+  pool[sit].out_card[idx][1] = (char)cards[0];
+  pool[sit].out_card[idx][2] = (char)cards[1];
+  pool[sit].out_card[idx][3] = (char)cards[2];
+
+  if (type == 3 || type == 11) { /* 明槓或暗槓 */
+    pool[sit].out_card[idx][4] = (char)cards[2];
+    pool[sit].out_card[idx][5] = 0;
+  } else {
+    pool[sit].out_card[idx][4] = 0;
+  }
+  pool[sit].out_card_index++;
+  return true;
+}
+
+/* 處理桌長端收到玩家出牌封包並分派吃/碰/槓/胡檢查 (401 MSG_THROW_CARD) */
+static void handle_client_throw_card(int player_id, cJSON* data) {
+  int sit = player[player_id].sit;
+  if (sit < 1 || sit > 4) return;
+
+  pool[sit].time += thinktime();
+  display_time(sit);
+
+  /* 廣播玩家思考時間 (312 MSG_TIME) */
+  cJSON* payload = cJSON_CreateObject();
+  cJSON_AddNumberToObject(payload, "sit", sit);
+  cJSON_AddNumberToObject(payload, "time", pool[sit].time);
+  broadcast_table_json(1, MSG_TIME, payload);
+  cJSON_Delete(payload);
+
+  pool[sit].first_round = 0;
+  in_kang = 0;
+  show_newcard(sit, 3);
+
+  /* 廣播更新手牌顯示 (314 MSG_SHOW_NEW_CARD) */
+  payload = cJSON_CreateObject();
+  cJSON_AddNumberToObject(payload, "sit", sit);
+  cJSON_AddNumberToObject(payload, "mode", 3);
+  broadcast_table_json(player_id, MSG_SHOW_NEW_CARD, payload);
+  cJSON_Delete(payload);
+
+  int card = j_int(data, "card");
+
+  /* 廣播出牌結果 (402 MSG_CARD_THROWN) */
+  payload = cJSON_CreateObject();
+  cJSON_AddNumberToObject(payload, "user_id", player_id);
+  cJSON_AddNumberToObject(payload, "card", card);
+  broadcast_table_json(player_id, MSG_CARD_THROWN, payload);
+  cJSON_Delete(payload);
+
+  current_id = player_id;
+  current_card = card;
+  getting_card = 0;
+  show_cardmsg(sit, card);
+  throw_card(card);
+  record_discard(sit, card);
+  return_cursor();
+
+  /* 從該玩家手牌中移除打出的牌，避免迴圈變數遮蔽造成未初始化索引 */
+  int found_idx = -1;
+  for (int k = 0; k < pool[sit].num; k++) {
+    if (pool[sit].card[k] == current_card) {
+      found_idx = k;
+      break;
+    }
+  }
+  if (found_idx >= 0 && found_idx < pool[sit].num) {
+    pool[sit].card[found_idx] = pool[sit].card[pool[sit].num];
+  }
+  sort_pool(sit);
+  check_on = 1;
+  send_card_on = 0;
+  next_player_on = 0;
+
+  /* 檢查其餘玩家是否可吃/碰/槓/胡 */
+  for (int s = 1; s <= 4; s++) {
+    if (table[s] > 0 && table[s] != player_id) check_card(s, card);
+  }
+  for (int s = 1; s <= 4; s++) {
+    if (table[s] > 1 && table[s] < MAX_PLAYER && s != turn) {
+      in_check[s] = 0;
+      for (int j = 1; j < check_number; j++) {
+        if (check_flag[s][j]) {
+          /* 傳送 501 MSG_CHECK_CARD */
+          payload = cJSON_CreateObject();
+          cJSON_AddNumberToObject(payload, "eat", check_flag[s][1]);
+          cJSON_AddNumberToObject(payload, "pong", check_flag[s][2]);
+          cJSON_AddNumberToObject(payload, "kang", check_flag[s][3]);
+          cJSON_AddNumberToObject(payload, "win", check_flag[s][4]);
+          send_json(player[table[s]].sockfd, MSG_CHECK_CARD, payload);
+
+          in_check[s] = 1;
+          break;
+        }
+      }
+    }
+  }
+  in_check[my_sit] = 0;
+  for (int j = 1; j < check_number; j++) {
+    if (check_flag[my_sit][j]) {
+      in_check[my_sit] = 1;
+      init_check_mode();
+      break;
+    }
+  }
+}
+
+/* 處理桌長端收到客戶端吃/碰/槓宣告並同步全桌狀態 (530 MSG_SHOW_EPK) */
+static void handle_client_show_epk(int player_id, cJSON* data) {
+  gettimeofday(&before, NULL);
+  /* 協定中的 "sit" 欄位實際上為 player[] 索引 (user_id) */
+  int epk_user_id = j_int(data, "sit");
+  int type = j_int(data, "type");
+  if (epk_user_id < 0 || epk_user_id >= MAX_PLAYER) return;
+
+  int epk_sit = player[epk_user_id].sit;
+  if (epk_sit < 1 || epk_sit > 4) return;
+
+  cJSON* cards_arr = cJSON_GetObjectItem(data, "cards");
+  int c[3] = {0, 0, 0};
+  if (cards_arr && cJSON_IsArray(cards_arr)) {
+    for (int k = 0; k < 3; k++) {
+      cJSON* item = cJSON_GetArrayItem(cards_arr, k);
+      if (item) c[k] = item->valueint;
+    }
+  }
+
+  turn = epk_sit;
+  card_owner = turn;
+  display_point(turn);
+
+  apply_epk_meld_to_pool(turn, type, c);
+  draw_epk(epk_user_id, type, c[0], c[1], c[2]);
+
+  /* 廣播吃/碰/槓資訊給其餘玩家 */
+  broadcast_table_json(player_id, MSG_SHOW_EPK, data);
+  return_cursor();
+
+  /* 更新牌桌端紀錄的該玩家手牌 */
+  switch (type) {
+    case 2:
+      if (pool[turn].num >= 3) {
+        for (int i = 0; i < pool[turn].num - 1; i++) {
+          if (pool[turn].card[i] == c[1]) {
+            pool[turn].card[i] = pool[turn].card[pool[turn].num - 1];
+            pool[turn].card[i + 1] = pool[turn].card[pool[turn].num - 2];
+            break;
+          }
+        }
+        pool[turn].num -= 3;
+        sort_pool(turn);
+      }
+      break;
+    case 3:
+    case 11:
+      if (pool[turn].num >= 3) {
+        for (int i = 0; i < pool[turn].num - 2; i++) {
+          if (pool[turn].card[i] == c[1]) {
+            pool[turn].card[i] = pool[turn].card[pool[turn].num - 1];
+            pool[turn].card[i + 1] = pool[turn].card[pool[turn].num - 2];
+            pool[turn].card[i + 2] = pool[turn].card[pool[turn].num - 3];
+            break;
+          }
+        }
+        pool[turn].num -= 3;
+        sort_pool(turn);
+      }
+      break;
+    case 7:
+    case 8:
+    case 9:
+      if (pool[turn].num >= 3) {
+        int idx0 = search_card(turn, c[0]);
+        if (idx0 >= 0) {
+          pool[turn].card[idx0] = pool[turn].card[pool[turn].num - 1];
+        }
+        int idx2 = search_card(turn, c[2]);
+        if (idx2 >= 0) {
+          pool[turn].card[idx2] = pool[turn].card[pool[turn].num - 2];
+        }
+        pool[turn].num -= 3;
+        sort_pool(turn);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+/* 處理入桌端收到牌桌伺服器轉發的吃/碰/槓畫面與副露更新 (530 MSG_SHOW_EPK) */
+static void handle_serv_show_epk(cJSON* data) {
+  /* 協定中的 "sit" 欄位實際上為 player[] 索引 (user_id) */
+  int epk_user_id = j_int(data, "sit");
+  int type = j_int(data, "type");
+  if (epk_user_id < 0 || epk_user_id >= MAX_PLAYER) return;
+
+  int epk_sit = player[epk_user_id].sit;
+  if (epk_sit < 1 || epk_sit > 4) return;
+
+  cJSON* cards_arr = cJSON_GetObjectItem(data, "cards");
+  int c[3] = {0, 0, 0};
+  if (cards_arr && cJSON_IsArray(cards_arr)) {
+    for (int k = 0; k < 3; k++) {
+      cJSON* item = cJSON_GetArrayItem(cards_arr, k);
+      if (item) c[k] = item->valueint;
+    }
+  }
+
+  turn = epk_sit;
+  card_owner = turn;
+  display_point(turn);
+
+  bool applied = apply_epk_meld_to_pool(turn, type, c);
+  if (type != 12 && applied) {
+    draw_epk(epk_user_id, type, c[0], c[1], c[2]);
+    if (pool[turn].num >= 3) {
+      pool[turn].num -= 3;
+    }
+  }
+  return_cursor();
+}
+
 /*
  * 處理 GPS 伺服器訊息
  */
 void handle_gps_message(int msg_id, cJSON* data) {
   char msg_buf[255];
   char ans_buf[255];
-  char ans_buf1[255];
   cJSON* payload = NULL;
 
   switch (msg_id) {
@@ -50,9 +406,9 @@ void handle_gps_message(int msg_id, cJSON* data) {
       if (my_pass[0] != 0)
         strncpy(ans_buf, (char*)my_pass, sizeof(ans_buf) - 1);
       else {
-        ans_buf[0] = 0;
+        ans_buf[0] = '\0';
         ask_question("請輸入你的密碼：", ans_buf, 8, 0);
-        ans_buf[8] = 0;
+        ans_buf[8] = '\0';
       }
       ans_buf[sizeof(ans_buf) - 1] = '\0';
 
@@ -82,10 +438,10 @@ void handle_gps_message(int msg_id, cJSON* data) {
       my_pass[0] = 0;
       if (pass_count == 3) leave();
       do {
-        ans_buf[0] = 0;
+        ans_buf[0] = '\0';
         ask_question("密碼錯誤! 請重新輸入你的名稱：", ans_buf, 10, 1);
-      } while (ans_buf[0] == 0);
-      ans_buf[10] = 0;
+      } while (ans_buf[0] == '\0');
+      ans_buf[10] = '\0';
 
       payload = cJSON_CreateObject();
       cJSON_AddStringToObject(payload, "name", ans_buf);
@@ -96,57 +452,17 @@ void handle_gps_message(int msg_id, cJSON* data) {
       break;
 
     case MSG_NEW_USER: /* 5 */
-      ans_buf[0] = 0;
-      ask_question("看來你是個新朋友, 你要使用這個名稱嗎？(y/N)：", ans_buf, 1,
-                   1);
-      if (ans_buf[0] == 'y' || ans_buf[0] == 'Y') {
-        ans_buf[0] = 0;
-        ask_question("請輸入你的密碼：", ans_buf, 8, 0);
-        ans_buf1[0] = 0;
-        ask_question("請再輸入一次確認：", ans_buf1, 8, 0);
-        ans_buf[8] = 0;
-        ans_buf1[8] = 0;
-        while (1) {
-          if (strcmp(ans_buf, ans_buf1) == 0) {
-            payload = cJSON_CreateObject();
-            cJSON_AddStringToObject(payload, "password", ans_buf);
-            send_json(gps_sockfd, MSG_CREATE_ACCOUNT, payload);
-
-            strncpy((char*)my_pass, ans_buf, sizeof(my_pass) - 1);
-            my_pass[sizeof(my_pass) - 1] = '\0';
-            break;
-          } else {
-            ans_buf[0] = 0;
-            ask_question("兩次密碼不同! 請重新輸入你的密碼：", ans_buf, 8, 0);
-            ans_buf1[0] = 0;
-            ask_question("請再輸入一次確認：", ans_buf1, 8, 0);
-            ans_buf[8] = 0;
-            ans_buf1[8] = 0;
-          }
-        }
-      } else {
-        do {
-          ans_buf[0] = 0;
-          ask_question("請重新輸入你的名稱：", ans_buf, 10, 1);
-        } while (ans_buf[0] == 0);
-        ans_buf[10] = 0;
-
-        payload = cJSON_CreateObject();
-        cJSON_AddStringToObject(payload, "name", ans_buf);
-        send_json(gps_sockfd, MSG_LOGIN, payload);
-
-        strncpy((char*)my_name, ans_buf, sizeof(my_name) - 1);
-        my_name[sizeof(my_name) - 1] = '\0';
-      }
+      handle_new_user_prompt();
       break;
 
     case MSG_DUPLICATE_LOGIN: /* 6 */
-      ans_buf[0] = 0;
+      ans_buf[0] = '\0';
       ask_question("重覆進入! 你要殺掉另一個帳號嗎? (y/N)：", ans_buf, 1, 1);
       if (ans_buf[0] == 'y' || ans_buf[0] == 'Y') {
         send_json(gps_sockfd, MSG_KILL_DUPLICATE, NULL);
-      } else
+      } else {
         leave();
+      }
       break;
 
     case MSG_VERSION_ERROR: /* 10 */
@@ -180,36 +496,7 @@ void handle_gps_message(int msg_id, cJSON* data) {
     } break;
 
     case MSG_OPEN_OK: /* 12 */
-      init_serv_socket();
-      if (serv_sockfd < 0) {
-        send_gps_line("無法建立牌桌伺服器，請稍後再試。");
-        break;
-      }
-      payload = cJSON_CreateObject();
-      cJSON_AddNumberToObject(payload, "port", SERV_PORT - 1);
-      send_json(gps_sockfd, MSG_OPEN_TABLE, payload);
-
-      my_id = 1;
-      in_serv = 1;
-      on_seat = 0;
-      player_in_table = 1;
-      player[1].sit = 1;
-      player[1].money = my_money;
-      player[1].id = my_gps_id;
-      strncpy(player[1].name, (char*)my_name, sizeof(player[1].name) - 1);
-      player[1].name[sizeof(player[1].name) - 1] = '\0';
-      player[1].in_table = 1;
-      my_sit = 1;
-      for (int i = 0; i <= 4; i++) table[i] = 0;
-      table[1] = 1;
-      if (player_in_table == PLAYER_NUM) {
-        init_playing_screen();
-        opening();
-        open_deal();
-      }
-      send_gps_line("您已建立新桌，目前人數1人，可使用 /who 查詢本桌清單");
-      send_gps_line("如要關桌請輸入 /Leave (/L) 踢除使用者請用 /Kick ");
-      send_gps_line("請用 /Note <附註> 設定附註，其他人查詢空桌時將可參考。");
+      handle_open_table_ok();
       break;
 
     case MSG_TEXT_MESSAGE: /* 101 */
@@ -238,35 +525,14 @@ void handle_gps_message(int msg_id, cJSON* data) {
       new_client = 1;
       break;
 
-    case MSG_GAME_START_REQ: /* 15 response from GPS */
-      strncpy(current_match_id, j_str(data, "match_id"), sizeof(current_match_id) - 1);
-      current_match_id[sizeof(current_match_id) - 1] = '\0';
-      move_serial = 0;
-      
-      /* Broadcast match_id to all other players */
-      payload = cJSON_CreateObject();
-      cJSON_AddStringToObject(payload, "match_id", current_match_id);
-      for (int i = 2; i < MAX_PLAYER; i++) {
-        if (player[i].in_table) {
-          send_json(player[i].sockfd, MSG_MATCH_ID, cJSON_Duplicate(payload, 1));
-        }
-      }
-      cJSON_Delete(payload);
-
-      /* Start the game */
-      init_playing_screen();
-      for (int i = 2; i < MAX_PLAYER; i++) {
-        if (player[i].in_table) {
-          send_json(player[i].sockfd, MSG_INIT_SCREEN, NULL);
-        }
-      }
-      opening();
-      open_deal();
+    case MSG_GAME_START_REQ: /* 15：GPS 回傳開局 match_id */
+      handle_game_start_response(data);
       break;
 
     default:
       snprintf(msg_buf, sizeof(msg_buf), "Unknown msg_id=%d", msg_id);
       display_comment(msg_buf);
+      break;
   }
 }
 
@@ -274,42 +540,22 @@ void handle_gps_message(int msg_id, cJSON* data) {
  * 處理其他客戶端訊息 (P2P)
  */
 void handle_client_message(int player_id, int msg_id, cJSON* data) {
-  int i, sit;
-  cJSON* payload = NULL;
-
   if (player_id < 0 || player_id >= MAX_PLAYER) return;
 
   switch (msg_id) {
     case MSG_TEXT_MESSAGE: /* 101 */
       send_gps_line((char*)j_str(data, "text"));
-      {
-        // Re-broadcast
-        for (int i = 2; i < MAX_PLAYER; i++) {
-          if (player[i].in_table && i != player_id) {
-            send_json(player[i].sockfd, msg_id, cJSON_Duplicate(data, 1));
-          }
-        }
-      }
+      broadcast_table_json(player_id, msg_id, data);
       break;
 
     case MSG_ACTION_CHAT: /* 102 */
       display_comment((char*)j_str(data, "text"));
-      /* Broadcast */
-      for (int i = 2; i < MAX_PLAYER; i++) {
-        if (player[i].in_table && i != player_id) {
-          send_json(player[i].sockfd, msg_id, cJSON_Duplicate(data, 1));
-        }
-      }
+      broadcast_table_json(player_id, msg_id, data);
       break;
 
     case MSG_AI_MODE: /* 130 */
       player[player_id].is_ai = j_int(data, "enabled");
-      /* Broadcast */
-      for (int i = 2; i < MAX_PLAYER; i++) {
-        if (player[i].in_table && i != player_id) {
-          send_json(player[i].sockfd, msg_id, cJSON_Duplicate(data, 1));
-        }
-      }
+      broadcast_table_json(player_id, msg_id, data);
       break;
 
     case MSG_LEAVE: /* 200 */
@@ -317,12 +563,7 @@ void handle_client_message(int player_id, int msg_id, cJSON* data) {
       break;
 
     case MSG_NEW_ROUND: /* 290 */
-      /* Broadcast */
-      for (int i = 2; i < MAX_PLAYER; i++) {
-        if (player[i].in_table && i != player_id) {
-          send_json(player[i].sockfd, msg_id, cJSON_Duplicate(data, 1));
-        }
-      }
+      broadcast_table_json(player_id, msg_id, data);
       opening();
       open_deal();
       break;
@@ -334,116 +575,15 @@ void handle_client_message(int player_id, int msg_id, cJSON* data) {
     case MSG_FINISH: /* 315 */
       break;
 
-    case MSG_THROW_CARD: /* 401 */ {
-      sit = player[player_id].sit;
-      if (sit < 1 || sit > 4) break;
+    case MSG_THROW_CARD: /* 401 */
+      handle_client_throw_card(player_id, data);
+      break;
 
-      pool[sit].time += thinktime();
-      display_time(sit);
-
-      /* 廣播玩家思考時間 (312 MSG_TIME) */
-      payload = cJSON_CreateObject();
-      cJSON_AddNumberToObject(payload, "sit", sit);
-      cJSON_AddNumberToObject(payload, "time", pool[sit].time);
-      for (int k = 2; k < MAX_PLAYER; k++) {
-        if (player[k].in_table && k != 1) {
-          send_json(player[k].sockfd, MSG_TIME, cJSON_Duplicate(payload, 1));
-        }
-      }
-      cJSON_Delete(payload);
-
-      pool[sit].first_round = 0;
-      in_kang = 0;
-      show_newcard(sit, 3);
-
-      /* 廣播更新手牌顯示 (314 MSG_SHOW_NEW_CARD) */
-      payload = cJSON_CreateObject();
-      cJSON_AddNumberToObject(payload, "sit", sit);
-      cJSON_AddNumberToObject(payload, "mode", 3);
-      for (int k = 2; k < MAX_PLAYER; k++) {
-        if (player[k].in_table && k != player_id) {
-          send_json(player[k].sockfd, MSG_SHOW_NEW_CARD,
-                    cJSON_Duplicate(payload, 1));
-        }
-      }
-      cJSON_Delete(payload);
-
-      int card = j_int(data, "card");
-
-      /* 廣播出牌結果 (402 MSG_CARD_THROWN) */
-      payload = cJSON_CreateObject();
-      cJSON_AddNumberToObject(payload, "user_id", player_id);
-      cJSON_AddNumberToObject(payload, "card", card);
-      for (int k = 2; k < MAX_PLAYER; k++) {
-        if (player[k].in_table && k != player_id) {
-          send_json(player[k].sockfd, MSG_CARD_THROWN,
-                    cJSON_Duplicate(payload, 1));
-        }
-      }
-      cJSON_Delete(payload);
-
-      current_id = player_id;
-      current_card = card;
-      getting_card = 0;
-      show_cardmsg(sit, card);
-      throw_card(card);
-      record_discard(sit, card);
-      return_cursor();
-
-      /* 從該玩家手牌中移除打出的牌，避免迴圈變數遮蔽造成未初始化索引 */
-      int found_idx = -1;
-      for (int k = 0; k < pool[sit].num; k++) {
-        if (pool[sit].card[k] == current_card) {
-          found_idx = k;
-          break;
-        }
-      }
-      if (found_idx >= 0 && found_idx < pool[sit].num) {
-        pool[sit].card[found_idx] = pool[sit].card[pool[sit].num];
-      }
-      sort_pool(sit);
-      check_on = 1;
-      send_card_on = 0;
-      next_player_on = 0;
-
-      /* 檢查其餘玩家是否可吃/碰/槓/胡 */
-      for (int s = 1; s <= 4; s++) {
-        if (table[s] > 0 && table[s] != player_id) check_card(s, card);
-      }
-      for (int s = 1; s <= 4; s++) {
-        if (table[s] > 1 && table[s] < MAX_PLAYER && s != turn) {
-          in_check[s] = 0;
-          for (int j = 1; j < check_number; j++) {
-            if (check_flag[s][j]) {
-              /* 傳送 501 MSG_CHECK_CARD */
-              payload = cJSON_CreateObject();
-              cJSON_AddNumberToObject(payload, "eat", check_flag[s][1]);
-              cJSON_AddNumberToObject(payload, "pong", check_flag[s][2]);
-              cJSON_AddNumberToObject(payload, "kang", check_flag[s][3]);
-              cJSON_AddNumberToObject(payload, "win", check_flag[s][4]);
-              send_json(player[table[s]].sockfd, MSG_CHECK_CARD, payload);
-
-              in_check[s] = 1;
-              break;
-            }
-          }
-        }
-      }
-      in_check[my_sit] = 0;
-      for (int j = 1; j < check_number; j++) {
-        if (check_flag[my_sit][j]) {
-          in_check[my_sit] = 1;
-          init_check_mode();
-          break;
-        }
-      }
-    } break;
-
-    case MSG_WAIT_HIT: /* 450 */
-      sit = player[player_id].sit;
+    case MSG_WAIT_HIT: /* 450 */ {
+      int sit = player[player_id].sit;
       if (sit < 1 || sit > 4) break;
       wait_hit[sit] = 1;
-      break;
+    } break;
 
     case MSG_CHECK_CARD: /* 501 */
       if (my_sit < 1 || my_sit > 4) break;
@@ -454,33 +594,28 @@ void handle_client_message(int player_id, int msg_id, cJSON* data) {
       init_check_mode();
       break;
 
-    case MSG_CHECK_RESULT: /* 510 */
-      sit = player[player_id].sit;
+    case MSG_CHECK_RESULT: /* 510 */ {
+      int sit = player[player_id].sit;
       if (sit < 1 || sit > 4) break;
       in_check[sit] = 0;
       check_for[sit] = j_int(data, "action");
-      break;
+    } break;
 
-    case MSG_NEXT_REQUEST: /* 515 */
-      sit = player[player_id].sit;
+    case MSG_NEXT_REQUEST: /* 515 */ {
+      int sit = player[player_id].sit;
       if (sit < 1 || sit > 4) break;
       next_player_request = 0;
       turn = sit;
 
-      /* 廣播 310 MSG_PLAYER_POINTER */
-      payload = cJSON_CreateObject();
+      /* 廣播輪到出牌的座位指標 (310 MSG_PLAYER_POINTER) */
+      cJSON* payload = cJSON_CreateObject();
       cJSON_AddNumberToObject(payload, "sit", turn);
-      for (int k = 2; k < MAX_PLAYER; k++) {
-        if (player[k].in_table && k != player_id) {
-          send_json(player[k].sockfd, MSG_PLAYER_POINTER,
-                    cJSON_Duplicate(payload, 1));
-        }
-      }
+      broadcast_table_json(player_id, MSG_PLAYER_POINTER, payload);
       cJSON_Delete(payload);
 
       display_point(turn);
       return_cursor();
-      break;
+    } break;
 
     case MSG_FLOWER: /* 525 */ {
       int flower_sit = j_int(data, "sit");
@@ -492,124 +627,12 @@ void handle_client_message(int player_id, int msg_id, cJSON* data) {
       send_card_request = 1;
       draw_flower(flower_sit, flower_card);
       /* 廣播花牌資訊給桌內其餘玩家 */
-      for (int k = 2; k < MAX_PLAYER; k++) {
-        if (player[k].in_table && k != player_id) {
-          send_json(player[k].sockfd, msg_id, cJSON_Duplicate(data, 1));
-        }
-      }
+      broadcast_table_json(player_id, msg_id, data);
     } break;
 
-    case MSG_SHOW_EPK: /* 530 */ {
-      gettimeofday(&before, (struct timezone*)0);
-      /* 協定中的 "sit" 欄位實際上為 player[] 索引 (user_id) */
-      int epk_user_id = j_int(data, "sit");
-      int type = j_int(data, "type");
-      if (epk_user_id < 0 || epk_user_id >= MAX_PLAYER) break;
-
-      int epk_sit = player[epk_user_id].sit;
-      if (epk_sit < 1 || epk_sit > 4) break;
-
-      cJSON* cards = cJSON_GetObjectItem(data, "cards");
-      int c[5] = {0};
-      if (cards && cJSON_IsArray(cards)) {
-        for (int k = 0; k < 3; k++) {
-          cJSON* item = cJSON_GetArrayItem(cards, k);
-          if (item) c[k] = item->valueint;
-        }
-      }
-
-      turn = epk_sit;
-      card_owner = turn;
-      display_point(turn);
-
-      if (type == 12) { /* 加槓 */
-        for (i = 0; i < pool[turn].out_card_index; i++) {
-          if (pool[turn].out_card[i][0] == 2 &&
-              pool[turn].out_card[i][1] == c[0]) {
-            pool[turn].out_card[i][0] = 12;
-            pool[turn].out_card[i][4] = (char)c[0];
-            pool[turn].out_card[i][5] = 0;
-            break;
-          }
-        }
-      } else {
-        if (pool[turn].out_card_index < 10) {
-          for (i = 0; i <= 3; i++) {
-            pool[turn].out_card[pool[turn].out_card_index][i] = 0;
-          }
-          pool[turn].out_card[pool[turn].out_card_index][0] = (char)type;
-          pool[turn].out_card[pool[turn].out_card_index][1] = (char)c[0];
-          pool[turn].out_card[pool[turn].out_card_index][2] = (char)c[1];
-          pool[turn].out_card[pool[turn].out_card_index][3] = (char)c[2];
-
-          if (type == 3 || type == 11) { /* 槓牌 */
-            pool[turn].out_card[pool[turn].out_card_index][4] = (char)c[2];
-            pool[turn].out_card[pool[turn].out_card_index][5] = 0;
-          } else {
-            pool[turn].out_card[pool[turn].out_card_index][4] = 0;
-          }
-          pool[turn].out_card_index++;
-        }
-      }
-
-      draw_epk(epk_user_id, type, c[0], c[1], c[2]);
-
-      /* 廣播吃/碰/槓資訊 */
-      for (int k = 2; k < MAX_PLAYER; k++) {
-        if (player[k].in_table && k != player_id) {
-          send_json(player[k].sockfd, msg_id, cJSON_Duplicate(data, 1));
-        }
-      }
-      return_cursor();
-
-      /* 更新牌桌端紀錄的該玩家手牌 */
-      switch (type) {
-        case 2:
-          if (pool[turn].num >= 3) {
-            for (i = 0; i < pool[turn].num - 1; i++) {
-              if (pool[turn].card[i] == c[1]) {
-                pool[turn].card[i] = pool[turn].card[pool[turn].num - 1];
-                pool[turn].card[i + 1] = pool[turn].card[pool[turn].num - 2];
-                break;
-              }
-            }
-            pool[turn].num -= 3;
-            sort_pool(turn);
-          }
-          break;
-        case 3:
-        case 11:
-          if (pool[turn].num >= 3) {
-            for (i = 0; i < pool[turn].num - 2; i++) {
-              if (pool[turn].card[i] == c[1]) {
-                pool[turn].card[i] = pool[turn].card[pool[turn].num - 1];
-                pool[turn].card[i + 1] = pool[turn].card[pool[turn].num - 2];
-                pool[turn].card[i + 2] = pool[turn].card[pool[turn].num - 3];
-                break;
-              }
-            }
-            pool[turn].num -= 3;
-            sort_pool(turn);
-          }
-          break;
-        case 7:
-        case 8:
-        case 9:
-          if (pool[turn].num >= 3) {
-            int idx0 = search_card(turn, c[0]);
-            if (idx0 >= 0) {
-              pool[turn].card[idx0] = pool[turn].card[pool[turn].num - 1];
-            }
-            int idx2 = search_card(turn, c[2]);
-            if (idx2 >= 0) {
-              pool[turn].card[idx2] = pool[turn].card[pool[turn].num - 2];
-            }
-            pool[turn].num -= 3;
-            sort_pool(turn);
-          }
-          break;
-      }
-    } break;
+    case MSG_SHOW_EPK: /* 530 */
+      handle_client_show_epk(player_id, data);
+      break;
 
     default:
       break;
@@ -621,7 +644,6 @@ void handle_client_message(int player_id, int msg_id, cJSON* data) {
  */
 void handle_serv_message(int msg_id, cJSON* data) {
   char msg_buf[255];
-  int i;
 
   switch (msg_id) {
     case MSG_TEXT_MESSAGE: /* 101 */
@@ -646,7 +668,9 @@ void handle_serv_message(int msg_id, cJSON* data) {
     case MSG_LEAVE:        /* 200 */
       send_json(gps_sockfd, MSG_LEAVE_TABLE_GPS, NULL);
       if (table_sockfd >= 0) {
-        FD_CLR(table_sockfd, &afds);
+        if (table_sockfd < FD_SETSIZE) {
+          FD_CLR(table_sockfd, &afds);
+        }
         close(table_sockfd);
         table_sockfd = -1;
       }
@@ -670,7 +694,8 @@ void handle_serv_message(int msg_id, cJSON* data) {
       player[user_id].sit = sit;
       player_in_table = count;
 
-      if (strcmp((char*)my_name, player[user_id].name) == 0) {
+      if (strncmp((char*)my_name, player[user_id].name,
+                  sizeof(player[user_id].name)) == 0) {
         snprintf(msg_buf, sizeof(msg_buf),
                  "您已加入此桌，目前人數 %d ", player_in_table);
       } else {
@@ -706,7 +731,7 @@ void handle_serv_message(int msg_id, cJSON* data) {
     case MSG_TABLE_INFO: /* 204 */ {
       cJSON* tbl = cJSON_GetObjectItem(data, "table");
       if (cJSON_IsArray(tbl)) {
-        for (i = 1; i <= 4; i++) {
+        for (int i = 1; i <= 4; i++) {
           cJSON* item = cJSON_GetArrayItem(tbl, i - 1);
           if (item) {
             int uid = item->valueint;
@@ -763,7 +788,8 @@ void handle_serv_message(int msg_id, cJSON* data) {
       break;
 
     case MSG_MATCH_ID: /* 320 */
-      strncpy(current_match_id, j_str(data, "match_id"), sizeof(current_match_id) - 1);
+      strncpy(current_match_id, j_str(data, "match_id"),
+              sizeof(current_match_id) - 1);
       current_match_id[sizeof(current_match_id) - 1] = '\0';
       move_serial = 0;
       if (screen_mode == PLAYING_SCREEN_MODE) {
@@ -783,11 +809,12 @@ void handle_serv_message(int msg_id, cJSON* data) {
       break;
 
     case MSG_DEAL_CARDS: /* 302 */ {
+      if (my_sit < 1 || my_sit > 4) break;
       cJSON* cards = cJSON_GetObjectItem(data, "cards");
       if (cJSON_IsArray(cards)) {
-        for (i = 0; i < 16; i++) {
+        for (int i = 0; i < 16; i++) {
           cJSON* item = cJSON_GetArrayItem(cards, i);
-          if (item) pool[my_sit].card[i] = item->valueint;
+          if (item) pool[my_sit].card[i] = (char)item->valueint;
         }
         sort_card(0);
       }
@@ -847,7 +874,7 @@ void handle_serv_message(int msg_id, cJSON* data) {
     } break;
 
     case MSG_SEA_BOTTOM: /* 330 */
-      for (i = 1; i <= 4; i++) {
+      for (int i = 1; i <= 4; i++) {
         if (table[i] && i != my_sit) {
           show_allcard(i);
           show_kang(i);
@@ -889,7 +916,7 @@ void handle_serv_message(int msg_id, cJSON* data) {
       check_flag[my_sit][3] = j_int(data, "kang");
       check_flag[my_sit][4] = j_int(data, "win");
 
-      for (i = 1; i <= 4; i++) {
+      for (int i = 1; i <= 4; i++) {
         if (check_flag[my_sit][i]) go_to_check = 1;
       }
 
@@ -900,7 +927,7 @@ void handle_serv_message(int msg_id, cJSON* data) {
     case MSG_WIND_INFO: /* 518 */ {
       cJSON* winds = cJSON_GetObjectItem(data, "winds");
       if (cJSON_IsArray(winds)) {
-        for (i = 1; i <= 4; i++) {
+        for (int i = 1; i <= 4; i++) {
           cJSON* item = cJSON_GetArrayItem(winds, i - 1);
           if (item && item->valueint >= 1 && item->valueint <= 4) {
             pool[i].door_wind = (char)item->valueint;
@@ -952,64 +979,9 @@ void handle_serv_message(int msg_id, cJSON* data) {
       draw_flower(flower_sit, flower_card);
     } break;
 
-    case MSG_SHOW_EPK: /* 530 */ {
-      /* 協定中的 "sit" 欄位實際上為 player[] 索引 (user_id) */
-      int epk_user_id = j_int(data, "sit");
-      int type = j_int(data, "type");
-      if (epk_user_id < 0 || epk_user_id >= MAX_PLAYER) break;
-
-      int epk_sit = player[epk_user_id].sit;
-      if (epk_sit < 1 || epk_sit > 4) break;
-
-      cJSON* cards = cJSON_GetObjectItem(data, "cards");
-      int c[5] = {0};
-      if (cards && cJSON_IsArray(cards)) {
-        for (int k = 0; k < 3; k++) {
-          cJSON* item = cJSON_GetArrayItem(cards, k);
-          if (item) c[k] = item->valueint;
-        }
-      }
-
-      turn = epk_sit;
-      card_owner = turn;
-      display_point(turn);
-
-      if (type == 12) {
-        for (i = 0; i < pool[turn].out_card_index; i++) {
-          if (pool[turn].out_card[i][1] == c[0] &&
-              pool[turn].out_card[i][2] == c[1]) {
-            pool[turn].out_card[i][0] = 12;
-            pool[turn].out_card[i][4] = (char)c[0];
-            pool[turn].out_card[i][5] = 0;
-            break;
-          }
-        }
-      } else {
-        if (pool[turn].out_card_index < 10) {
-          for (i = 0; i <= 3; i++) {
-            pool[turn].out_card[pool[turn].out_card_index][i] = 0;
-          }
-          pool[turn].out_card[pool[turn].out_card_index][0] = (char)type;
-          pool[turn].out_card[pool[turn].out_card_index][1] = (char)c[0];
-          pool[turn].out_card[pool[turn].out_card_index][2] = (char)c[1];
-          pool[turn].out_card[pool[turn].out_card_index][3] = (char)c[2];
-
-          if (type == 3 || type == 11) {
-            pool[turn].out_card[pool[turn].out_card_index][4] = (char)c[2];
-            pool[turn].out_card[pool[turn].out_card_index][5] = 0;
-          } else {
-            pool[turn].out_card[pool[turn].out_card_index][4] = 0;
-          }
-
-          draw_epk(epk_user_id, type, c[0], c[1], c[2]);
-          pool[turn].out_card_index++;
-          if (pool[turn].num >= 3) {
-            pool[turn].num -= 3;
-          }
-        }
-      }
-      return_cursor();
-    } break;
+    case MSG_SHOW_EPK: /* 530 */
+      handle_serv_show_epk(data);
+      break;
 
     default:
       break;

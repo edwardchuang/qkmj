@@ -165,6 +165,17 @@ static void load_talk_from_history(const char* src) {
   redraw_talk_line();
 }
 
+/* 廣播 JSON 封包給桌內所有非 exclude_id 的連線玩家（不接管 payload 所有權） */
+static void broadcast_table_json(int exclude_id, int msg_id, cJSON* payload) {
+  for (int i = 2; i < MAX_PLAYER; i++) {
+    if (player[i].in_table && i != exclude_id) {
+      cJSON* copy = (payload != NULL) ? cJSON_Duplicate(payload, 1) : NULL;
+      if (payload != NULL && copy == NULL) continue;
+      send_json(player[i].sockfd, msg_id, copy);
+    }
+  }
+}
+
 void action_throw_card(int index) {
   play_mode = WAIT_CARD;
   in_kang = 0;
@@ -172,7 +183,7 @@ void action_throw_card(int index) {
   pool[my_sit].first_round = 0;
 
   if (in_join) {
-    /* 401 MSG_THROW_CARD */
+    /* 傳送出牌訊息給牌桌伺服器 (401 MSG_THROW_CARD) */
     cJSON* payload = cJSON_CreateObject();
     cJSON_AddNumberToObject(payload, "card", pool[my_sit].card[index]);
     send_json(table_sockfd, MSG_THROW_CARD, payload);
@@ -182,50 +193,36 @@ void action_throw_card(int index) {
     current_id = my_id;
     current_card = pool[my_sit].card[index];
   } else if (in_serv) {
-    /* need not to check card for itself */
+    /* 桌長自家出牌不需對自己進行吃/碰/槓/胡檢查 */
     pool[my_sit].time += thinktime();
     display_time(my_sit);
 
-    /* 312 MSG_TIME */
+    /* 廣播思考時間 (312 MSG_TIME) */
     cJSON* payload = cJSON_CreateObject();
     cJSON_AddNumberToObject(payload, "sit", my_sit);
     cJSON_AddNumberToObject(payload, "time", pool[my_sit].time);
-    for (int i = 2; i < MAX_PLAYER; i++) {
-      if (player[i].in_table && i != 1) {
-        send_json(player[i].sockfd, MSG_TIME, cJSON_Duplicate(payload, 1));
-      }
-    }
+    broadcast_table_json(1, MSG_TIME, payload);
     cJSON_Delete(payload);
 
-    /* 314 MSG_SHOW_NEW_CARD */
+    /* 廣播更新出牌後的手牌顯示 (314 MSG_SHOW_NEW_CARD) */
     payload = cJSON_CreateObject();
     cJSON_AddNumberToObject(payload, "sit", my_sit);
     cJSON_AddNumberToObject(payload, "mode", 3);
-    for (int i = 2; i < MAX_PLAYER; i++) {
-      if (player[i].in_table && i != 1) {
-        send_json(player[i].sockfd, MSG_SHOW_NEW_CARD,
-                  cJSON_Duplicate(payload, 1));
-      }
-    }
+    broadcast_table_json(1, MSG_SHOW_NEW_CARD, payload);
     cJSON_Delete(payload);
 
-    /* 402 MSG_CARD_THROWN */
+    /* 廣播桌長出牌結果 (402 MSG_CARD_THROWN，user_id=1 代表桌長) */
     payload = cJSON_CreateObject();
-    cJSON_AddNumberToObject(payload, "user_id", 1); /* 1 is me (server) */
+    cJSON_AddNumberToObject(payload, "user_id", 1);
     cJSON_AddNumberToObject(payload, "card", pool[my_sit].card[index]);
-    for (int i = 2; i < MAX_PLAYER; i++) {
-      if (player[i].in_table && i != 1) {
-        send_json(player[i].sockfd, MSG_CARD_THROWN,
-                  cJSON_Duplicate(payload, 1));
-      }
-    }
+    broadcast_table_json(1, MSG_CARD_THROWN, payload);
     cJSON_Delete(payload);
 
     send_game_log("Throw", pool[my_sit].card[index], NULL);
 
     current_card = pool[my_sit].card[index];
     for (int i = 1; i <= 4; i++) {
-      if (table[i] > 1) { /* clients */
+      if (table[i] > 1) { /* 檢查非桌長客戶端 */
         check_card(i, current_card);
       }
     }
@@ -233,7 +230,7 @@ void action_throw_card(int index) {
       if (table[i] > 1) {
         for (int j = 1; j < check_number; j++) {
           if (check_flag[i][j]) {
-            /* 501 MSG_CHECK_CARD */
+            /* 傳送吃/碰/槓/胡檢查通知 (501 MSG_CHECK_CARD) */
             payload = cJSON_CreateObject();
             cJSON_AddNumberToObject(payload, "eat", check_flag[i][1]);
             cJSON_AddNumberToObject(payload, "pong", check_flag[i][2]);
@@ -271,52 +268,33 @@ void action_throw_card(int index) {
 }
 
 void action_draw_card() {
-  int card;
   play_mode = WAIT_CARD;
   if (in_join) {
-    /* 313 MSG_REQUEST_CARD */
+    /* 向牌桌伺服器請求摸牌 (313 MSG_REQUEST_CARD) */
     send_json(table_sockfd, MSG_REQUEST_CARD, NULL);
   } else {
-    card = mj[card_point++];
+    int card = mj[card_point++];
     current_card = card;
     show_num(2, 70, 144 - card_point - 16, 2);
-    /* change turn */
+    /* 更新目前持牌者座位並廣播 (305 MSG_CARD_OWNER) */
     card_owner = my_sit;
 
-    /* 305 MSG_CARD_OWNER */
     cJSON* payload = cJSON_CreateObject();
     cJSON_AddNumberToObject(payload, "sit", my_sit);
-    for (int i = 2; i < MAX_PLAYER; i++) {
-      if (player[i].in_table && i != 1) {
-        send_json(player[i].sockfd, MSG_CARD_OWNER,
-                  cJSON_Duplicate(payload, 1));
-      }
-    }
+    broadcast_table_json(1, MSG_CARD_OWNER, payload);
     cJSON_Delete(payload);
 
-    /* show new cardback */
-    /* 314 MSG_SHOW_NEW_CARD */
+    /* 通知其餘玩家顯示桌長摸牌牌背 (314 MSG_SHOW_NEW_CARD) */
     payload = cJSON_CreateObject();
     cJSON_AddNumberToObject(payload, "sit", my_sit);
     cJSON_AddNumberToObject(payload, "mode", 2);
-    for (int i = 2; i < MAX_PLAYER; i++) {
-      if (player[i].in_table && i != 1) {
-        send_json(player[i].sockfd, MSG_SHOW_NEW_CARD,
-                  cJSON_Duplicate(payload, 1));
-      }
-    }
+    broadcast_table_json(1, MSG_SHOW_NEW_CARD, payload);
     cJSON_Delete(payload);
 
-    /* change card number */
-    /* 306 MSG_CARD_POINT */
+    /* 廣播最新牌山指標 (306 MSG_CARD_POINT) */
     payload = cJSON_CreateObject();
     cJSON_AddNumberToObject(payload, "count", card_point);
-    for (int i = 2; i < MAX_PLAYER; i++) {
-      if (player[i].in_table && i != 1) {
-        send_json(player[i].sockfd, MSG_CARD_POINT,
-                  cJSON_Duplicate(payload, 1));
-      }
-    }
+    broadcast_table_json(1, MSG_CARD_POINT, payload);
     cJSON_Delete(payload);
 
     /* 取得新牌並處理補花 */
@@ -343,9 +321,9 @@ void action_draw_card() {
   }
 }
 
-/* 確認吃/碰/槓/胡選項（消除 goto 並支援快捷鍵與 Enter 共用） */
-static void handle_check_confirm(int* eat_count, int* current_eat,
-                                 int eat_pool[5]) {
+/* 確認吃/碰/槓/胡選項（支援快捷鍵與 Enter 共用） */
+static void handle_check_confirm(int* eat_count, int eat_pool[5],
+                                 int* current_eat) {
   char msg_buf[255];
 
   if (current_check && !check_flag[my_sit][current_check]) return;
@@ -357,32 +335,32 @@ static void handle_check_confirm(int* eat_count, int* current_eat,
   }
   show_cardmsg(0, 0);
   if (current_check == EAT) {
-    int m = 0;
-    eat_pool[m] = 0;
+    int count = 0;
+    eat_pool[count] = 0;
     if (current_card % 10 >= 3 &&
         search_card(my_sit, current_card - 2) >= 0 &&
         search_card(my_sit, current_card - 1) >= 0) {
-      eat_pool[m++] = current_card - 2;
+      eat_pool[count++] = current_card - 2;
     }
     if (current_card % 10 >= 2 && current_card % 10 <= 8 &&
         search_card(my_sit, current_card - 1) >= 0 &&
         search_card(my_sit, current_card + 1) >= 0) {
-      eat_pool[m++] = current_card - 1;
+      eat_pool[count++] = current_card - 1;
     }
     if (current_card % 10 <= 7 &&
         search_card(my_sit, current_card + 1) >= 0 &&
         search_card(my_sit, current_card + 2) >= 0) {
-      eat_pool[m++] = current_card;
+      eat_pool[count++] = current_card;
     }
-    eat_pool[m] = 0;
-    *eat_count = m;
-    if (m > 1) {
+    eat_pool[count] = 0;
+    *eat_count = count;
+    if (count > 1) {
       input_mode = EAT_MODE;
       /* 顯示多種吃牌組合供玩家選擇 */
       wmvaddstr(stdscr, 15, 58, "┌───────┐");
       wmvaddstr(stdscr, 16, 58, "│              │");
       wmvaddstr(stdscr, 17, 58, "└───────┘");
-      for (int i = 0; i < m; i++) {
+      for (int i = 0; i < count; i++) {
         if (eat_pool[i]) {
           snprintf(msg_buf, sizeof(msg_buf), "%d%d%d", eat_pool[i] % 10,
                    eat_pool[i] % 10 + 1, eat_pool[i] % 10 + 2);
@@ -393,7 +371,7 @@ static void handle_check_confirm(int* eat_count, int* current_eat,
       eat_x = org_eat_x;
       eat_y = org_eat_y;
       return_cursor();
-    } else if (m == 1) {
+    } else if (count == 1) {
       int eat_action = current_card - eat_pool[0] + 7;
       write_check(eat_action);
       input_mode = PLAY_MODE;
@@ -413,13 +391,172 @@ static void handle_check_confirm(int* eat_count, int* current_eat,
 /* 確認吃牌組合並送出動作 */
 static void handle_eat_confirm(int current_eat, const int eat_pool[5]) {
   input_mode = PLAY_MODE;
+  if (current_eat < 0 || current_eat >= 5) {
+    write_check(0);
+    show_cardmsg(0, 0);
+    return;
+  }
   int eat_action = current_card - eat_pool[current_eat] + 7;
   write_check(eat_action);
   show_cardmsg(0, 0);
 }
 
+/* 處理 PLAY_MODE 下的選牌、出牌、摸牌與作弊換牌按鍵 */
+static void handle_play_mode_key(int key) {
+  if (key >= 'a' && key <= 'a' + pool[my_sit].num) {
+    if (play_mode == THROW_CARD) {
+      current_item = key - 'a';
+      return_cursor();
+      action_throw_card(current_item);
+      return;
+    }
+  }
+  switch (key) {
+    case 0:
+      break;
+    case TAB:
+      input_mode = TALK_MODE;
+      current_mode = PLAY_MODE;
+      return_cursor();
+      break;
+    case '3':
+      break;
+    case ',':
+    case KEY_LEFT:
+      if (play_mode != THROW_CARD) break;
+      current_item--;
+      if (current_item == -1) current_item = pool[my_sit].num;
+      pos_x = INDEX_X + (16 - pool[my_sit].num + current_item) * 2;
+      if (current_item == pool[my_sit].num) pos_x++;
+      return_cursor();
+      break;
+    case '.':
+    case KEY_RIGHT:
+      if (play_mode != THROW_CARD) break;
+      current_item++;
+      if (current_item == pool[my_sit].num + 1) current_item = 0;
+      pos_x = INDEX_X + (16 - pool[my_sit].num + current_item) * 2;
+      if (current_item == pool[my_sit].num) pos_x++;
+      return_cursor();
+      break;
+    case '`':
+      if (!cheat_mode) break;
+      if (play_mode == THROW_CARD && !in_join && in_serv) {
+        card_index--;
+        if (card_index < card_point) card_index = 143;
+        char card = mj[card_index];
+        change_card(current_item, card);
+        mj[card_index] = pool[my_sit].card[current_item];
+        return_cursor();
+      }
+      break;
+    case CTRL_L:
+      redraw_screen();
+      break;
+    case KEY_ENTER:
+    case ENTER:
+    case SPACE:
+      if (play_mode == GET_CARD) {
+        action_draw_card();
+      } else if (play_mode == THROW_CARD) {
+        action_throw_card(current_item);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+/* 處理 CHECK_MODE 下的吃/碰/槓/胡選項移動與確認按鍵 */
+static void handle_check_mode_key(int key, int* eat_count, int eat_pool[5],
+                                  int* current_eat) {
+  if (key >= '0' && key <= '0' + check_number - 1) {
+    current_check = key - '0';
+    check_x = org_check_x + current_check * 3;
+    return_cursor();
+    handle_check_confirm(eat_count, eat_pool, current_eat);
+    return;
+  }
+  switch (key) {
+    case 0:
+      break;
+    case TAB:
+      input_mode = TALK_MODE;
+      current_mode = CHECK_MODE;
+      return_cursor();
+      break;
+    case CTRL_L:
+      redraw_screen();
+      break;
+    case ',':
+    case KEY_LEFT:
+      current_check--;
+      if (current_check == -1) current_check = check_number - 1;
+      check_x = org_check_x + current_check * 3;
+      return_cursor();
+      break;
+    case '.':
+    case KEY_RIGHT:
+      current_check++;
+      if (current_check == check_number) current_check = 0;
+      check_x = org_check_x + current_check * 3;
+      return_cursor();
+      break;
+    case KEY_ENTER:
+    case ENTER:
+    case SPACE:
+      handle_check_confirm(eat_count, eat_pool, current_eat);
+      break;
+    default:
+      break;
+  }
+}
+
+/* 處理 EAT_MODE 下的多種吃牌組合快速鍵與方向鍵選擇 */
+static void handle_eat_mode_key(int key, int eat_count, const int eat_pool[5],
+                                int* current_eat) {
+  for (int i = 0; i < eat_count; i++) {
+    if (key == '0' + eat_pool[i] % 10) {
+      *current_eat = i;
+      handle_eat_confirm(*current_eat, eat_pool);
+      return;
+    }
+  }
+  switch (key) {
+    case TAB:
+      input_mode = TALK_MODE;
+      current_mode = EAT_MODE;
+      return_cursor();
+      break;
+    case ',':
+    case KEY_LEFT:
+      if (*current_eat <= 0) break;
+      (*current_eat)--;
+      eat_x -= 4;
+      return_cursor();
+      break;
+    case '.':
+    case KEY_RIGHT:
+      if (*current_eat >= eat_count - 1) break;
+      (*current_eat)++;
+      eat_x += 4;
+      return_cursor();
+      break;
+    case CTRL_L:
+      redraw_screen();
+      break;
+    case KEY_ENTER:
+    case ENTER:
+    case SPACE:
+      handle_eat_confirm(*current_eat, eat_pool);
+      break;
+    default:
+      break;
+  }
+}
+
 /* 處理 TALK_MODE 下的 UTF-8 游標移動、刪除、歷史紀錄與多位元組輸入 */
-static void handle_talk_key(int key) {
+static void handle_talk_mode_key(int key) {
   sync_talk_cursor();
 
   switch (key) {
@@ -483,7 +620,7 @@ static void handle_talk_key(int key) {
     }
     case CTRL_H:
     case BACKSPACE:
-    case KEY_BACKSPACE: /* ncurses */ {
+    case KEY_BACKSPACE: /* ncurses 退格鍵 */ {
       if (talk_cursor_byte == 0) break;
       int prev_byte = utf8_prev_char_offset(talk_buf, talk_cursor_byte);
       int del_len = talk_cursor_byte - prev_byte;
@@ -572,212 +709,72 @@ static void handle_talk_key(int key) {
 }
 
 void process_key() {
-  int key;
-  static int m, current_eat;
-  static int eat_pool[5];
-  char card;
+  static int eat_count = 0;
+  static int current_eat = 0;
+  static int eat_pool[5] = {0};
 
   while (Check_for_data(0)) {
-    key = my_getch();
-    /* ---------  PLAY_MODE  ------------ */
-    if (input_mode == PLAY_MODE) {
-      if (key >= 'a' && key <= 'a' + pool[my_sit].num) {
-        if (play_mode == THROW_CARD) {
-          current_item = key - 'a';
-          return_cursor();
-          action_throw_card(current_item);
-          continue;
-        }
-      }
-      switch (key) {
-        case 0:
-          break;
-        case TAB:
-          input_mode = TALK_MODE;
-          current_mode = PLAY_MODE;
-          return_cursor();
-          break;
-        case '3':
-          break;
-        case ',':
-        case KEY_LEFT:
-          if (play_mode != THROW_CARD) break;
-          current_item--;
-          if (current_item == -1) current_item = pool[my_sit].num;
-          pos_x = INDEX_X + (16 - pool[my_sit].num + current_item) * 2;
-          if (current_item == pool[my_sit].num) pos_x++;
-          return_cursor();
-          break;
-        case '.':
-        case KEY_RIGHT:
-          if (play_mode != THROW_CARD) break;
-          current_item++;
-          if (current_item == pool[my_sit].num + 1) current_item = 0;
-          pos_x = INDEX_X + (16 - pool[my_sit].num + current_item) * 2;
-          if (current_item == pool[my_sit].num) pos_x++;
-          return_cursor();
-          break;
-        case '`':
-          if (!cheat_mode) break;
-          if (play_mode == THROW_CARD) {
-            if (in_join) {
-            } else if (in_serv) {
-              card_index--;
-              if (card_index < card_point) card_index = 143;
-              card = mj[card_index];
-              change_card(current_item, card);
-              mj[card_index] = pool[my_sit].card[current_item];
-              return_cursor();
-            }
-          }
-          break;
-        case CTRL_L:
-          redraw_screen();
-          break;
-        case KEY_ENTER:
-        case ENTER:
-        case SPACE:
-          if (play_mode == GET_CARD) {
-            action_draw_card();
-            break;
-          } else if (play_mode == THROW_CARD) {
-            action_throw_card(current_item);
-            break;
-          } else {
-            break;
-          }
-        default:
-          break;
-      }
-    } else if (input_mode == CHECK_MODE) {
-      if (key >= '0' && key <= '0' + check_number - 1) {
-        current_check = key - '0';
-        check_x = org_check_x + current_check * 3;
-        return_cursor();
-        handle_check_confirm(&m, &current_eat, eat_pool);
-        continue;
-      }
-      switch (key) {
-        case 0:
-          break;
-        case TAB:
-          input_mode = TALK_MODE;
-          current_mode = CHECK_MODE;
-          return_cursor();
-          break;
-        case CTRL_L:
-          redraw_screen();
-          break;
-        case ',':
-        case KEY_LEFT:
-          current_check--;
-          if (current_check == -1) current_check = check_number - 1;
-          check_x = org_check_x + current_check * 3;
-          return_cursor();
-          break;
-        case '.':
-        case KEY_RIGHT:
-          current_check++;
-          if (current_check == check_number) current_check = 0;
-          check_x = org_check_x + current_check * 3;
-          return_cursor();
-          break;
-        case KEY_ENTER:
-        case ENTER:
-        case SPACE:
-          handle_check_confirm(&m, &current_eat, eat_pool);
-          break;
-        default:
-          break;
-      }
-    } else if (input_mode == EAT_MODE) {
-      /* --------- CHOOSE_EAT  ------------ */
-      bool quick_matched = false;
-      for (int i = 0; i < m; i++) {
-        if (key == '0' + eat_pool[i] % 10) {
-          current_eat = i;
-          handle_eat_confirm(current_eat, eat_pool);
-          quick_matched = true;
-          break;
-        }
-      }
-      if (quick_matched) continue;
-      switch (key) {
-        case TAB:
-          input_mode = TALK_MODE;
-          current_mode = EAT_MODE;
-          return_cursor();
-          break;
-        case ',':
-        case KEY_LEFT:
-          if (current_eat <= 0) break;
-          current_eat--;
-          eat_x -= 4;
-          return_cursor();
-          break;
-        case '.':
-        case KEY_RIGHT:
-          if (current_eat >= m - 1) break;
-          current_eat++;
-          eat_x += 4;
-          return_cursor();
-          break;
-        case CTRL_L:
-          redraw_screen();
-          break;
-        case KEY_ENTER:
-        case ENTER:
-        case SPACE:
-          handle_eat_confirm(current_eat, eat_pool);
-          break;
-        default:
-          break;
-      }
-    } else if (input_mode == TALK_MODE) {
-      /* ---------  TALK_MODE  ------------ */
-      handle_talk_key(key);
+    int key = my_getch();
+    switch (input_mode) {
+      case PLAY_MODE:
+        handle_play_mode_key(key);
+        break;
+      case CHECK_MODE:
+        handle_check_mode_key(key, &eat_count, eat_pool, &current_eat);
+        break;
+      case EAT_MODE:
+        handle_eat_mode_key(key, eat_count, eat_pool, &current_eat);
+        break;
+      case TALK_MODE:
+        handle_talk_mode_key(key);
+        break;
+      default:
+        break;
     }
   }
 }
 
 int my_getch() {
-  int i;
-  static int l = 0;
+  int ch;
+  static int last_newline = 0;
   while (1) {
-    i = getch();
-    if ((i == 10 && l == ENTER) || (i == ENTER && l == 10)) {
-      l = 0;
+    ch = getch();
+    if ((ch == 10 && last_newline == ENTER) ||
+        (ch == ENTER && last_newline == 10)) {
+      last_newline = 0;
       continue;
     }
     break;
   }
-  if (i == 10 || i == ENTER) {
-    l = i;
+  if (ch == 10 || ch == ENTER) {
+    last_newline = ch;
     return ENTER;
   }
-  l = 0;
-  if (i == -1) leave();
-  /* telnet ESCAPE(\033) */
-  switch (i) {
+  last_newline = 0;
+  if (ch == -1) leave();
+  /* 處理終端機 ESCAPE (\033) 方向鍵轉譯 */
+  switch (ch) {
     case ESCAPE:
-      my_getch(); /* bypass [ */
+      my_getch(); /* 略過 '[' 字元 */
       switch (my_getch()) {
         case 'A':
-          i = KEY_UP;
+          ch = KEY_UP;
           break;
         case 'B':
-          i = KEY_DOWN;
+          ch = KEY_DOWN;
           break;
         case 'C':
-          i = KEY_RIGHT;
+          ch = KEY_RIGHT;
           break;
         case 'D':
-          i = KEY_LEFT;
+          ch = KEY_LEFT;
+          break;
+        default:
           break;
       }
       break;
     default:
       break;
   }
-  return i;
+  return ch;
 }

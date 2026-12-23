@@ -19,29 +19,33 @@
 
 struct passwd* userdata;
 
-int Check_for_data(int fd)
-/* Checks the socket descriptor fd to see if any incoming data has
-   arrived.  If yes, then returns 1.  If no, then returns 0.
-   If an error, returns -1 and stores the error message in socket_error.
-*/
-{
-  int status;        /* return code from Select call. */
-  fd_set wait_set;   /* A set representing the connections that
-                               have been established. */
-  struct timeval tm; /* A timelimit of zero for polling for new
-                        connections. */
+/* 廣播 JSON 封包給桌內所有非 exclude_id 的連線玩家（不接管 payload 所有權） */
+static void broadcast_table_json(int exclude_id, int msg_id, cJSON* payload) {
+  for (int i = 2; i < MAX_PLAYER; i++) {
+    if (player[i].in_table && i != exclude_id) {
+      cJSON* copy = (payload != NULL) ? cJSON_Duplicate(payload, 1) : NULL;
+      if (payload != NULL && copy == NULL) continue;
+      send_json(player[i].sockfd, msg_id, copy);
+    }
+  }
+}
+
+/*
+ * 檢查指定的檔案描述子是否有可讀取的資料。
+ * 有資料回傳 1，無資料回傳 0，發生錯誤或無效描述子回傳 -1。
+ */
+int Check_for_data(int fd) {
+  if (fd < 0 || fd >= FD_SETSIZE) return -1;
+
+  fd_set wait_set;
+  struct timeval tm;
 
   FD_ZERO(&wait_set);
   FD_SET(fd, &wait_set);
 
   tm.tv_sec = 0;
   tm.tv_usec = 500;
-  status = select(FD_SETSIZE, &wait_set, (fd_set*)0, (fd_set*)0, &tm);
-
-  /*  if (status < 0)
-      sprintf (socket_error, "Error in select: %s", sys_errlist[errno]); */
-
-  return (status);
+  return select(fd + 1, &wait_set, NULL, NULL, &tm);
 }
 
 void init_serv_socket() {
@@ -171,7 +175,7 @@ void accept_new_client() {
   player[player_id].sit = 0;
   player[player_id].is_ai = 0;
   player_in_table++;
-  /* assign a sit to the new comer */
+  /* 為新進玩家指派空座位 */
   if (player_in_table <= PLAYER_NUM) {
     for (int j = 1; j <= 4; j++) {
       if (!table[j]) {
@@ -189,63 +193,43 @@ void accept_new_client() {
   player[player_id].id = new_client_id;
   player[player_id].money = new_client_money;
 
-  /* 201 MSG_NEW_COMER_INFO */
+  /* 廣播新進玩家資訊給所有入桌玩家（含新玩家本人，201 MSG_NEW_COMER_INFO） */
   payload = cJSON_CreateObject();
   cJSON_AddNumberToObject(payload, "user_id", player_id);
   cJSON_AddNumberToObject(payload, "sit", player[player_id].sit);
   cJSON_AddNumberToObject(payload, "count", player_in_table);
   cJSON_AddStringToObject(payload, "name", player[player_id].name);
-  /* Broadcast to everyone (except 1 which is me, wait, new comer needs this
-     too?) Original: broadcast_msg(1, ...). accept_new_client calls
-     broadcast_msg(1, ..). broadcast_msg(id, ..) sends to everyone EXCEPT id. So
-     it sends to 2..MAX_PLAYER except 1. This INCLUDES the new player
-     (player_id). So new player receives 201.
-  */
-  for (int j = 2; j < MAX_PLAYER; j++) {
-    if (player[j].in_table) {
-      /* Need to clone payload for each send, or reuse? send_json deletes it. */
-      send_json(player[j].sockfd, MSG_NEW_COMER_INFO,
-                cJSON_Duplicate(payload, 1));
-    }
-  }
+  broadcast_table_json(1, MSG_NEW_COMER_INFO, payload);
   cJSON_Delete(payload);
 
-  /* 205 MSG_MY_INFO */
-  /* Send to new player only */
+  /* 單獨傳送身分與座位資訊給新進玩家 (205 MSG_MY_INFO) */
   payload = cJSON_CreateObject();
   cJSON_AddNumberToObject(payload, "user_id", player_id);
   cJSON_AddNumberToObject(payload, "sit", player[player_id].sit);
   cJSON_AddStringToObject(payload, "name", player[player_id].name);
   send_json(player[player_id].sockfd, MSG_MY_INFO, payload);
 
-  /* 202 MSG_UPDATE_MONEY_P2P */
-  /* Broadcast new player money to everyone */
+  /* 廣播新進玩家金額資訊給所有入桌玩家 (202 MSG_UPDATE_MONEY_P2P) */
   payload = cJSON_CreateObject();
   cJSON_AddNumberToObject(payload, "user_id", player_id);
   cJSON_AddNumberToObject(payload, "money", new_client_money);
   cJSON_AddNumberToObject(payload, "db_id", new_client_id);
-  for (int j = 2; j < MAX_PLAYER; j++) {
-    if (player[j].in_table) {
-      send_json(player[j].sockfd, MSG_UPDATE_MONEY_P2P,
-                cJSON_Duplicate(payload, 1));
-    }
-  }
+  broadcast_table_json(1, MSG_UPDATE_MONEY_P2P, payload);
   cJSON_Delete(payload);
 
   new_client = 0;
-  /* write_msg(gps_sockfd, "111"); Removed */
 
-  /* Send all player info to the new player */
+  /* 將目前已在桌內的其他玩家資訊逐一同步給新進玩家 */
   for (int j = 1; j < MAX_PLAYER; j++) {
     if (player[j].in_table && j != player_id) {
-      /* 203 MSG_OTHER_INFO */
+      /* 傳送既有玩家基本資料 (203 MSG_OTHER_INFO) */
       payload = cJSON_CreateObject();
       cJSON_AddNumberToObject(payload, "user_id", j);
       cJSON_AddNumberToObject(payload, "sit", player[j].sit);
       cJSON_AddStringToObject(payload, "name", player[j].name);
       send_json(player[player_id].sockfd, MSG_OTHER_INFO, payload);
 
-      /* 202 MSG_UPDATE_MONEY_P2P */
+      /* 傳送既有玩家金額資訊 (202 MSG_UPDATE_MONEY_P2P) */
       payload = cJSON_CreateObject();
       cJSON_AddNumberToObject(payload, "user_id", j);
       cJSON_AddNumberToObject(payload, "money", player[j].money);
@@ -253,11 +237,9 @@ void accept_new_client() {
       send_json(player[player_id].sockfd, MSG_UPDATE_MONEY_P2P, payload);
     }
   }
-  /* Check the number of player in table */
+  /* 若桌內人數已達開局人數，向 GPS 請求本局 match_id 後正式開局 */
   if (player_in_table == PLAYER_NUM) {
-    /* Request match_id from GPS before starting */
     send_json(gps_sockfd, MSG_GAME_START_REQ, NULL);
-    /* The game will actually start in handle_gps_message when MSG_GAME_START_REQ response arrives */
   }
 }
 
@@ -275,16 +257,11 @@ void close_client(int player_id) {
     player_in_table--;
   }
 
-  /* 206 MSG_PLAYER_LEAVE */
+  /* 廣播玩家離桌訊息 (206 MSG_PLAYER_LEAVE) */
   payload = cJSON_CreateObject();
   cJSON_AddNumberToObject(payload, "user_id", player_id);
   cJSON_AddNumberToObject(payload, "count", player_in_table);
-  for (int i = 2; i < MAX_PLAYER; i++) {
-    if (player[i].in_table && i != player_id) {
-      send_json(player[i].sockfd, MSG_PLAYER_LEAVE,
-                cJSON_Duplicate(payload, 1));
-    }
-  }
+  broadcast_table_json(player_id, MSG_PLAYER_LEAVE, payload);
   cJSON_Delete(payload);
 
   snprintf(msg_buf, sizeof(msg_buf), "%s 離開此桌，目前人數剩下 %d 人",
@@ -317,8 +294,8 @@ void close_join() {
 
 void close_serv() {
   in_serv = 0;
-  for (int i = 2; i < MAX_PLAYER; i++)  // Note that i start from 2
-  {
+  /* 逐一通知並關閉所有入桌客戶端（索引 1 為桌長本人，故自 2 起算） */
+  for (int i = 2; i < MAX_PLAYER; i++) {
     if (player[i].in_table) {
       send_json(player[i].sockfd, MSG_LEADER_LEAVE, NULL);
       close_client(i);
@@ -334,8 +311,8 @@ void close_serv() {
   }
 }
 
-int leave() /* the ^C trap. */
-{
+/* 訊號攔截與正常結束清理函式 */
+int leave() {
   if (gps_sockfd >= 0) {
     send_json(gps_sockfd, MSG_LEAVE, NULL);
     close(gps_sockfd);
