@@ -24,9 +24,9 @@ typedef enum {
 void log_message(LogLevel level, const char *file, int line, const char *fmt, ...);
 
 /**
- * @brief Logs a game record to MongoDB with level="game".
- * 
- * @param json_str JSON string representing the game record.
+ * @brief 將對局紀錄寫入 MongoDB，日誌等級欄位為 level="game_record"。
+ *
+ * @param json_str 代表對局紀錄的 JSON 字串。
  */
 void log_game_record(const char *json_str);
 

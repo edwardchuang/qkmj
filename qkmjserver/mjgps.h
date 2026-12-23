@@ -50,6 +50,7 @@ struct player_info {
   int port;
   char version[10];
   int is_ai;
+  time_t last_heartbeat;
 };
 
 const char* lookup(struct sockaddr_in* cli_addrp);
@@ -57,7 +58,6 @@ char* genpasswd(const char* pw);
 int checkpasswd(const char* passwd, const char* test);
 
 int check_user(int player_id);
-void write_record(void);
 void close_id(int player_id);
 void close_connection(int player_id);
 void shutdown_server(void);
@@ -75,12 +75,10 @@ void send_msg(int player_id, char* msg);
 void invite(int player_id, const char* name);
 void init_socket(void);
 void init_variable(void);
-int read_user_name(const char* name);
-int read_user_name_update(const char* name, int player_id);
-int read_user_id(unsigned int id);
-int add_user(int player_id, const char* name, const char* passwd);
+int add_user(int player_id, const char* name, const char* passwd,
+             struct player_record* out_rec);
 void print_news(int fd);
-void welcome_user(int player_id);
+void welcome_user(int player_id, const struct player_record* rec);
 void show_online_users(int player_id);
 void show_current_state(int player_id);
 void update_client_money(int player_id);

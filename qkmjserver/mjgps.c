@@ -19,6 +19,7 @@
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,11 +41,11 @@
 #endif
 
 #include "logger.h"
-#include "mjgps_mongo_helpers.h"
 #include "mongo.h"
 #include "protocol.h"
 #include "protocol_def.h"
 #include "session_manager.h"
+#include "user_repo.h"
 
 #ifndef GIT_HASH
 #define GIT_HASH "unknown"
@@ -53,6 +54,8 @@
 #define MJGPS_VERSION "2.00 AI"
 #define ADMIN_USER "mjgps"
 #define MIN_JOIN_MONEY 0 /* 若允許負債入桌可改為 -999999 */
+#define SERVER_ID_MAX_LEN 128
+#define SESSION_HEARTBEAT_INTERVAL_SEC 30
 
 /* 全域變數 */
 volatile sig_atomic_t timeup = 0;
@@ -63,9 +66,49 @@ char number_map[20][5] = {"０", "１", "２", "３", "４",
 
 int gps_sockfd = -1;
 char climark[30];
+static char server_id[SERVER_ID_MAX_LEN];
 struct player_info player[MAX_PLAYER];
-struct player_record record;
 struct rlimit fd_limit;
+
+/* 產生本伺服器行程專屬識別碼（格式：<hostname>:<pid>） */
+static void init_server_id(void) {
+  char hostname[96];
+  if (gethostname(hostname, sizeof(hostname) - 1) != 0) {
+    strncpy(hostname, "gps-server", sizeof(hostname) - 1);
+  }
+  hostname[sizeof(hostname) - 1] = '\0';
+  if (hostname[0] == '\0') {
+    strncpy(hostname, "gps-server", sizeof(hostname) - 1);
+    hostname[sizeof(hostname) - 1] = '\0';
+  }
+  snprintf(server_id, sizeof(server_id), "%s:%ld", hostname, (long)getpid());
+}
+
+/* 更新線上玩家的 MongoDB 工作階段狀態並同步心跳時間戳記 */
+static void update_player_session_status(int player_id, const char* status,
+                                         const char* table_leader) {
+  if (player_id < 1 || player_id >= MAX_PLAYER ||
+      player[player_id].login != 2 || player[player_id].name[0] == '\0') {
+    return;
+  }
+  if (!session_update_status(player[player_id].name, status, table_leader)) {
+    LOG_WARN("Failed to update session status (%s) for %s", status,
+             player[player_id].name);
+  }
+  player[player_id].last_heartbeat = time(NULL);
+}
+
+/* 從資料庫重新讀取玩家資料並同步線上快取金額 */
+static bool sync_player_money_from_db(const char* name, int player_id) {
+  struct player_record rec;
+  if (!user_repo_find_by_name(name, &rec)) {
+    return false;
+  }
+  if (player[player_id].id == rec.id) {
+    player[player_id].money = rec.money;
+  }
+  return true;
+}
 
 /* 記錄本機網路介面 IP 位址 */
 static void log_local_ips(void) {
@@ -271,42 +314,35 @@ void list_stat(int fd, const char* name) {
   int total_num = 0;
   int order = 1;
   cJSON* payload;
-  bson_t* query;
+  struct player_record rec;
 
-  if (!read_user_name(name)) {
+  if (!user_repo_find_by_name(name, &rec)) {
     payload = cJSON_CreateObject();
     cJSON_AddStringToObject(payload, "text", "找不到這個人!");
     send_json(fd, MSG_TEXT_MESSAGE, payload);
     return;
   }
-  snprintf(msg_buf, sizeof(msg_buf), "◇名稱:%s ", record.name);
+  snprintf(msg_buf, sizeof(msg_buf), "◇名稱:%s ", rec.name);
 
-  if (record.game_count >= 16) {
+  if (rec.game_count >= 16) {
     /* 計算已玩局數 >= 16 且金額較高的玩家數，藉此計算名次 */
-    query = BCON_NEW("game_count", "{", "$gte", BCON_INT32(16), "}", "money",
-                     "{", "$gt", BCON_INT64((int64_t)record.money), "}");
-    int64_t higher_count =
-        mongo_count_documents(MONGO_DB_NAME, MONGO_COLLECTION_USERS, query);
-    bson_destroy(query);
+    int64_t higher_count = user_repo_count_ranked(16, rec.money, true);
     order = (higher_count >= 0) ? (int)higher_count + 1 : 1;
 
     /* 計算已玩局數 >= 16 的總玩家數 */
-    query = BCON_NEW("game_count", "{", "$gte", BCON_INT32(16), "}");
-    int64_t qualified_count =
-        mongo_count_documents(MONGO_DB_NAME, MONGO_COLLECTION_USERS, query);
-    bson_destroy(query);
+    int64_t qualified_count = user_repo_count_ranked(16, 0, false);
     total_num = (qualified_count >= 0) ? (int)qualified_count : 0;
   }
 
-  if (record.game_count < 16) {
+  if (rec.game_count < 16) {
     strncpy(order_buf, "無", sizeof(order_buf) - 1);
     order_buf[sizeof(order_buf) - 1] = '\0';
   } else {
     snprintf(order_buf, sizeof(order_buf), "%d/%d", order, total_num);
   }
   snprintf(msg_buf1, sizeof(msg_buf1),
-           "◇金額:%ld 排名:%s 上線次數:%d 已玩局數:%d", record.money,
-           order_buf, record.login_count, record.game_count);
+           "◇金額:%ld 排名:%s 上線次數:%d 已玩局數:%d", rec.money,
+           order_buf, rec.login_count, rec.game_count);
 
   payload = cJSON_CreateObject();
   cJSON_AddStringToObject(payload, "text", msg_buf);
@@ -456,7 +492,8 @@ void find_user(int fd, const char* name) {
     return;
   }
 
-  if (!read_user_name(name)) {
+  struct player_record rec;
+  if (!user_repo_find_by_name(name, &rec)) {
     snprintf(msg_buf, sizeof(msg_buf), "◇沒有 %s 這個人", name);
     payload = cJSON_CreateObject();
     cJSON_AddStringToObject(payload, "text", msg_buf);
@@ -468,7 +505,7 @@ void find_user(int fd, const char* name) {
     cJSON_AddStringToObject(payload, "text", msg_buf);
     send_json(fd, MSG_TEXT_MESSAGE, payload);
 
-    if (ctime_r(&record.last_login_time, time_buf) != NULL) {
+    if (ctime_r(&rec.last_login_time, time_buf) != NULL) {
       time_buf[strcspn(time_buf, "\n")] = '\0';
       snprintf(msg_buf, sizeof(msg_buf), "◇上次連線時間: %s", time_buf);
     } else {
@@ -621,64 +658,19 @@ void init_variable(void) {
   }
 }
 
-/* 依使用者名稱讀取資料庫紀錄 */
-int read_user_name(const char* name) {
-  bson_t* query;
-  bson_t* doc;
-
-  if (name == NULL || name[0] == '\0') {
-    return 0;
-  }
-
-  query = BCON_NEW("name", BCON_UTF8(name));
-  doc = mongo_find_document(MONGO_DB_NAME, MONGO_COLLECTION_USERS, query);
-  bson_destroy(query);
-
-  if (doc != NULL) {
-    bson_to_record(doc, &record);
-    bson_destroy(doc);
-    return 1;
-  }
-  return 0;
-}
-
-/* 讀取使用者資料並同步更新線上快取金額 */
-int read_user_name_update(const char* name, int player_id) {
-  if (read_user_name(name)) {
-    if (player[player_id].id == record.id) {
-      player[player_id].id = record.id;
-      player[player_id].money = record.money;
-    }
-    return 1;
-  }
-  return 0;
-}
-
-/* 依使用者 ID 讀取資料庫紀錄，找到回傳 1，否則回傳 0 */
-int read_user_id(unsigned int id) {
-  bson_t* query;
-  bson_t* doc;
-
-  query = BCON_NEW("user_id", BCON_INT64((int64_t)id));
-  doc = mongo_find_document(MONGO_DB_NAME, MONGO_COLLECTION_USERS, query);
-  bson_destroy(query);
-
-  if (doc != NULL) {
-    bson_to_record(doc, &record);
-    bson_destroy(doc);
-    return 1;
-  }
-  memset(&record, 0, sizeof(record));
-  return 0;
-}
-
-/* 新增玩家帳號並寫入 MongoDB */
-int add_user(int player_id, const char* name, const char* passwd) {
+/* 新增玩家帳號並寫入 MongoDB，成功時將新紀錄輸出至 out_rec */
+int add_user(int player_id, const char* name, const char* passwd,
+             struct player_record* out_rec) {
   int64_t new_id;
   const char* hashed_pw;
+  struct player_record rec;
 
   if (name == NULL || name[0] == '\0' || passwd == NULL || passwd[0] == '\0') {
     LOG_WARN("add_user rejected: empty username or password");
+    return 0;
+  }
+
+  if (!check_user(player_id)) {
     return 0;
   }
 
@@ -688,32 +680,35 @@ int add_user(int player_id, const char* name, const char* passwd) {
     return 0;
   }
 
-  new_id = mongo_get_next_sequence(MONGO_DB_NAME, MONGO_SEQUENCE_USERID);
+  new_id = user_repo_next_id();
   if (new_id < 0) {
     LOG_ERROR("Failed to generate user ID");
     return 0;
   }
 
-  memset(&record, 0, sizeof(record));
-  record.id = (unsigned int)new_id;
-  strncpy(record.name, name, sizeof(record.name) - 1);
-  record.name[sizeof(record.name) - 1] = '\0';
-  strncpy(record.password, hashed_pw, sizeof(record.password) - 1);
-  record.password[sizeof(record.password) - 1] = '\0';
-  record.money = DEFAULT_MONEY;
-  record.level = 0;
-  record.login_count = 1;
-  record.game_count = 0;
-  time(&record.regist_time);
-  record.last_login_time = record.regist_time;
-  format_login_from(player_id, record.last_login_from,
-                    sizeof(record.last_login_from));
+  memset(&rec, 0, sizeof(rec));
+  rec.id = (unsigned int)new_id;
+  strncpy(rec.name, name, sizeof(rec.name) - 1);
+  rec.name[sizeof(rec.name) - 1] = '\0';
+  strncpy(rec.password, hashed_pw, sizeof(rec.password) - 1);
+  rec.password[sizeof(rec.password) - 1] = '\0';
+  rec.money = DEFAULT_MONEY;
+  rec.level = 0;
+  rec.login_count = 1;
+  rec.game_count = 0;
+  time(&rec.regist_time);
+  rec.last_login_time = rec.regist_time;
+  format_login_from(player_id, rec.last_login_from,
+                    sizeof(rec.last_login_from));
 
-  if (check_user(player_id)) {
-    write_record();
-    return 1;
+  if (!user_repo_save(&rec)) {
+    LOG_ERROR("Failed to save new user [%s] to MongoDB", name);
+    return 0;
   }
-  return 0;
+  if (out_rec != NULL) {
+    *out_rec = rec;
+  }
+  return 1;
 }
 
 /* 檢查玩家是否列於黑名單 */
@@ -738,25 +733,12 @@ int check_user(int player_id) {
   return 1;
 }
 
-/* 將目前 record 寫回 MongoDB */
-void write_record(void) {
-  bson_t* query;
-  bson_t* doc;
-
-  query = BCON_NEW("user_id", BCON_INT64((int64_t)record.id));
-  doc = record_to_bson(&record);
-
-  if (doc != NULL) {
-    mongo_replace_document(MONGO_DB_NAME, MONGO_COLLECTION_USERS, query, doc);
-    bson_destroy(doc);
-  }
-  bson_destroy(query);
-}
-
-/* 從 MongoDB 讀取並傳送系統公告 */
+/* 從 MongoDB 讀取系統公告（依 date 欄位降冪排序）並傳送給客戶端 */
 void print_news(int fd) {
   bson_t* query = bson_new();
-  mongoc_cursor_t* cursor = mongo_find_documents(MONGO_DB_NAME, "news", query);
+  bson_t* opts = BCON_NEW("sort", "{", "date", BCON_INT32(-1), "}");
+  mongoc_cursor_t* cursor =
+      mongo_find_documents_with_opts(MONGO_DB_NAME, "news", query, opts);
   const bson_t* doc;
   cJSON* payload;
 
@@ -775,13 +757,18 @@ void print_news(int fd) {
     }
     mongoc_cursor_destroy(cursor);
   }
+  bson_destroy(opts);
   bson_destroy(query);
 }
 
 /* 完成使用者驗證並進入大廳 */
-void welcome_user(int player_id) {
+void welcome_user(int player_id, const struct player_record* rec) {
   char msg_buf[1000];
   cJSON* payload;
+
+  if (rec == NULL) {
+    return;
+  }
 
   if (strcmp(player[player_id].version, "093") < 0 ||
       player[player_id].version[0] == '\0') {
@@ -801,15 +788,16 @@ void welcome_user(int player_id) {
 
   print_news(player[player_id].sockfd);
 
-  player[player_id].id = record.id;
-  player[player_id].money = record.money;
+  player[player_id].id = rec->id;
+  player[player_id].money = rec->money;
   player[player_id].login = 2;
 
-  if (!session_create(player[player_id].name, "gps-server",
+  if (!session_create(player[player_id].name, server_id,
                       inet_ntoa(player[player_id].addr.sin_addr),
                       player[player_id].money)) {
     LOG_WARN("Failed to create session for %s", player[player_id].name);
   }
+  player[player_id].last_heartbeat = time(NULL);
 
   player[player_id].note[0] = '\0';
   show_online_users(player_id);
@@ -830,10 +818,7 @@ void show_online_users(int player_id) {
   int i;
   cJSON* payload;
 
-  bson_t* query = bson_new();
-  int64_t db_count =
-      mongo_count_documents(MONGO_DB_NAME, MONGO_COLLECTION_USERS, query);
-  bson_destroy(query);
+  int64_t db_count = user_repo_count_all();
   total_num = (db_count >= 0) ? (int)db_count : 0;
 
   for (i = 1; i < MAX_PLAYER; i++) {
@@ -906,11 +891,12 @@ void close_connection(int player_id) {
       player[player[player_id].join].serv > 0) {
     player[player[player_id].join].serv--;
   }
-  /* 若離線者為桌長，清除所有加入此桌玩家的殘留 join 參照 */
+  /* 若離線者為桌長，清除所有加入此桌玩家的殘留 join 參照並恢復大廳狀態 */
   if (player[player_id].serv > 0) {
     for (int i = 1; i < MAX_PLAYER; i++) {
       if (player[i].join == player_id) {
         player[i].join = 0;
+        update_player_session_status(i, SESSION_STATUS_LOBBY, NULL);
       }
     }
   }
@@ -922,6 +908,7 @@ void close_connection(int player_id) {
   player[player_id].join = 0;
   player[player_id].port = 0;
   player[player_id].is_ai = 0;
+  player[player_id].last_heartbeat = 0;
   player[player_id].version[0] = '\0';
   player[player_id].note[0] = '\0';
   player[player_id].name[0] = '\0';
@@ -939,6 +926,10 @@ void shutdown_server(void) {
       player[i].sockfd = -1;
     }
   }
+  if (server_id[0] != '\0') {
+    session_destroy_by_server(server_id);
+  }
+  session_mgmt_cleanup();
   LOG_WARN("QKMJ Server shutdown");
   mongo_disconnect();
   exit(0);
@@ -1059,7 +1050,7 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
       strncpy(player[player_id].name, name, sizeof(player[player_id].name) - 1);
       player[player_id].name[sizeof(player[player_id].name) - 1] = '\0';
 
-      if (read_user_name(player[player_id].name)) {
+      if (user_repo_find_by_name(player[player_id].name, NULL)) {
         send_json(player[player_id].sockfd, MSG_LOGIN_OK, NULL);
       } else {
         send_json(player[player_id].sockfd, MSG_NEW_USER, NULL);
@@ -1068,13 +1059,14 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
     }
 
     case MSG_CHECK_PASSWORD: /* 102 */ {
+      struct player_record rec;
       if (player[player_id].login != 1 || player[player_id].name[0] == '\0') {
         LOG_WARN("MSG_CHECK_PASSWORD rejected: invalid state=%d player_id=%d",
                  player[player_id].login, player_id);
         break;
       }
-      if (read_user_name(player[player_id].name)) {
-        if (checkpasswd(record.password, j_str(data, "password"))) {
+      if (user_repo_find_by_name(player[player_id].name, &rec)) {
+        if (checkpasswd(rec.password, j_str(data, "password"))) {
           int find_duplicated = 0;
           for (i = 1; i < MAX_PLAYER; i++) {
             if ((player[i].login == 2 || player[i].login == 3) &&
@@ -1089,13 +1081,15 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
             break;
           }
 
-          time(&record.last_login_time);
-          format_login_from(player_id, record.last_login_from,
-                            sizeof(record.last_login_from));
-          record.login_count++;
-          write_record();
+          time(&rec.last_login_time);
+          format_login_from(player_id, rec.last_login_from,
+                            sizeof(rec.last_login_from));
+          rec.login_count++;
+          if (!user_repo_save(&rec)) {
+            LOG_ERROR("Failed to update login record for [%s]", rec.name);
+          }
           if (check_user(player_id)) {
-            welcome_user(player_id);
+            welcome_user(player_id, &rec);
           } else {
             close_id(player_id);
           }
@@ -1112,6 +1106,7 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
     }
 
     case MSG_CREATE_ACCOUNT: /* 103 */ {
+      struct player_record rec;
       if (player[player_id].login != 1 || player[player_id].name[0] == '\0') {
         LOG_WARN("MSG_CREATE_ACCOUNT rejected: invalid state=%d player_id=%d",
                  player[player_id].login, player_id);
@@ -1119,7 +1114,7 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
         break;
       }
       /* 防止覆寫或重複建立已存在帳號 */
-      if (read_user_name(player[player_id].name)) {
+      if (user_repo_find_by_name(player[player_id].name, NULL)) {
         LOG_WARN("MSG_CREATE_ACCOUNT rejected: user [%s] already exists",
                  player[player_id].name);
         display_msg(player_id, "此帳號已存在!");
@@ -1127,16 +1122,17 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
         break;
       }
       if (!add_user(player_id, player[player_id].name,
-                    j_str(data, "password"))) {
+                    j_str(data, "password"), &rec)) {
         close_id(player_id);
         break;
       }
-      welcome_user(player_id);
+      welcome_user(player_id, &rec);
       break;
     }
 
     case MSG_CHANGE_PASSWORD: /* 104 */ {
-      if (!read_user_name(player[player_id].name)) {
+      struct player_record rec;
+      if (!user_repo_find_by_name(player[player_id].name, &rec)) {
         LOG_WARN("MSG_CHANGE_PASSWORD: user [%s] not found",
                  player[player_id].name);
         break;
@@ -1147,15 +1143,19 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
                  player[player_id].name);
         break;
       }
-      strncpy(record.password, new_hash, sizeof(record.password) - 1);
-      record.password[sizeof(record.password) - 1] = '\0';
-      write_record();
+      strncpy(rec.password, new_hash, sizeof(rec.password) - 1);
+      rec.password[sizeof(rec.password) - 1] = '\0';
+      if (!user_repo_save(&rec)) {
+        LOG_ERROR("MSG_CHANGE_PASSWORD: failed to save password for [%s]",
+                  player[player_id].name);
+      }
       break;
     }
 
-    case MSG_KILL_DUPLICATE: /* 105 */
+    case MSG_KILL_DUPLICATE: /* 105 */ {
+      struct player_record rec;
       if (player[player_id].login == 3 &&
-          read_user_name(player[player_id].name)) {
+          user_repo_find_by_name(player[player_id].name, &rec)) {
         for (i = 1; i < MAX_PLAYER; i++) {
           if ((player[i].login == 2 || player[i].login == 3) &&
               (i != player_id) &&
@@ -1163,18 +1163,21 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
             close_id(i);
           }
         }
-        time(&record.last_login_time);
-        format_login_from(player_id, record.last_login_from,
-                          sizeof(record.last_login_from));
-        record.login_count++;
-        write_record();
+        time(&rec.last_login_time);
+        format_login_from(player_id, rec.last_login_from,
+                          sizeof(rec.last_login_from));
+        rec.login_count++;
+        if (!user_repo_save(&rec)) {
+          LOG_ERROR("Failed to update login record for [%s]", rec.name);
+        }
         if (check_user(player_id)) {
-          welcome_user(player_id);
+          welcome_user(player_id, &rec);
         } else {
           close_id(player_id);
         }
       }
       break;
+    }
 
     case MSG_LIST_PLAYERS: /* 2 */
       list_player(player[player_id].sockfd);
@@ -1220,7 +1223,7 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
       break;
 
     case MSG_JOIN_TABLE: /* 11 */ {
-      if (!read_user_name_update(player[player_id].name, player_id)) {
+      if (!sync_player_money_from_db(player[player_id].name, player_id)) {
         payload = cJSON_CreateObject();
         cJSON_AddStringToObject(payload, "text", "查無此人");
         send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
@@ -1255,6 +1258,14 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
                 player[player[player_id].join].serv > 0) {
               player[player[player_id].join].serv--;
             }
+            if (player[player_id].serv > 0) {
+              for (int k = 1; k < MAX_PLAYER; k++) {
+                if (player[k].join == player_id) {
+                  player[k].join = 0;
+                  update_player_session_status(k, SESSION_STATUS_LOBBY, NULL);
+                }
+              }
+            }
 
             payload = cJSON_CreateObject();
             cJSON_AddNumberToObject(payload, "user_id", player[player_id].id);
@@ -1275,6 +1286,8 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
             player[player_id].join = i;
             player[player_id].serv = 0;
             player[i].serv++;
+            update_player_session_status(player_id, SESSION_STATUS_WAITING,
+                                         player[i].name);
             break;
           }
         }
@@ -1288,7 +1301,7 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
     }
 
     case MSG_OPEN_TABLE: /* 12 */
-      if (!read_user_name_update(player[player_id].name, player_id)) {
+      if (!sync_player_money_from_db(player[player_id].name, player_id)) {
         payload = cJSON_CreateObject();
         cJSON_AddStringToObject(payload, "text", "查無此人");
         send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
@@ -1311,13 +1324,16 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
         }
         player[player_id].join = 0;
       }
-      /* 清除原先加入此桌的玩家參照 */
+      /* 清除原先加入此桌的玩家參照並恢復大廳狀態 */
       for (i = 1; i < MAX_PLAYER; i++) {
         if (player[i].join == player_id) {
           player[i].join = 0;
+          update_player_session_status(i, SESSION_STATUS_LOBBY, NULL);
         }
       }
       player[player_id].serv = 1;
+      update_player_session_status(player_id, SESSION_STATUS_WAITING,
+                                   player[player_id].name);
       break;
 
     case MSG_LIST_TABLES_FREE: /* 13 */
@@ -1325,7 +1341,7 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
       break;
 
     case MSG_CHECK_OPEN: /* 14 */
-      if (!read_user_name_update(player[player_id].name, player_id)) {
+      if (!sync_player_money_from_db(player[player_id].name, player_id)) {
         payload = cJSON_CreateObject();
         cJSON_AddStringToObject(payload, "text", "查無此人");
         send_json(player[player_id].sockfd, MSG_TEXT_MESSAGE, payload);
@@ -1359,10 +1375,21 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
       payload = cJSON_CreateObject();
       cJSON_AddStringToObject(payload, "match_id", match_id);
       send_json(player[player_id].sockfd, MSG_GAME_START_REQ, payload);
+
+      /* 將桌長及所有已加入此桌的玩家工作階段狀態更新為 PLAYING */
+      update_player_session_status(player_id, SESSION_STATUS_PLAYING,
+                                   player[player_id].name);
+      for (i = 1; i < MAX_PLAYER; i++) {
+        if (player[i].login == 2 && player[i].join == player_id) {
+          update_player_session_status(i, SESSION_STATUS_PLAYING,
+                                       player[player_id].name);
+        }
+      }
       break;
     }
 
     case MSG_WIN_GAME: /* 20 */ {
+      struct player_record rec;
       /* 僅允許目前擔任桌長 (serv > 0) 的玩家回報勝負結算 */
       if (player[player_id].serv <= 0) {
         LOG_WARN(
@@ -1372,21 +1399,24 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
         break;
       }
       int winner_id = j_int(data, "winner_id");
-      if (winner_id < 0 || !read_user_id((unsigned int)winner_id)) {
+      if (winner_id < 0 ||
+          !user_repo_find_by_id((unsigned int)winner_id, &rec)) {
         LOG_WARN("MSG_WIN_GAME denied: winner_id %d not found (reported by %s)",
                  winner_id, player[player_id].name);
         break;
       }
-      record.money = (long)j_double(data, "money");
-      record.game_count++;
-      write_record();
+      rec.money = (long)j_double(data, "money");
+      rec.game_count++;
+      if (!user_repo_save(&rec)) {
+        LOG_ERROR("MSG_WIN_GAME: failed to save record for winner_id=%d",
+                  winner_id);
+      }
 
-      LOG_INFO("Game End: Winner [%d] Money update: %ld", winner_id,
-               record.money);
+      LOG_INFO("Game End: Winner [%d] Money update: %ld", winner_id, rec.money);
 
       for (i = 1; i < MAX_PLAYER; i++) {
         if (player[i].login == 2 && player[i].id == (unsigned int)winner_id) {
-          player[i].money = record.money;
+          player[i].money = rec.money;
           break;
         }
       }
@@ -1408,7 +1438,7 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
       break;
     }
 
-    case 901: /* AI 軌跡日誌 (MSG_LOG_TRACE) */ {
+    case MSG_LOG_TRACE: /* 901: AI 軌跡日誌 */ {
       if (data != NULL) {
         char* json_str = cJSON_PrintUnformatted(data);
         if (json_str != NULL) {
@@ -1451,16 +1481,19 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
         for (i = 1; i < MAX_PLAYER; i++) {
           if (player[i].join == player_id) {
             player[i].join = 0;
+            update_player_session_status(i, SESSION_STATUS_LOBBY, NULL);
           }
         }
         player[player_id].serv = 0;
         player[player_id].join = 0;
+        update_player_session_status(player_id, SESSION_STATUS_LOBBY, NULL);
       } else if (player[player_id].join > 0 &&
                  player[player_id].join < MAX_PLAYER) {
         if (player[player[player_id].join].serv > 0) {
           player[player[player_id].join].serv--;
         }
         player[player_id].join = 0;
+        update_player_session_status(player_id, SESSION_STATUS_LOBBY, NULL);
       }
       break;
 
@@ -1478,6 +1511,20 @@ static void handle_player_message(int player_id, int msg_id, cJSON* data) {
       LOG_ERROR("Connection to %s error, closed it",
                 lookup(&(player[player_id].addr)));
       break;
+  }
+
+  /* 已登入玩家執行驗證後指令時，每 30 秒最多更新一次工作階段心跳 */
+  if (player[player_id].login == 2 && !is_pre_auth_command(msg_id)) {
+    time_t now = time(NULL);
+    if (player[player_id].last_heartbeat == 0 ||
+        (now - player[player_id].last_heartbeat) >=
+            SESSION_HEARTBEAT_INTERVAL_SEC) {
+      if (!session_heartbeat(player[player_id].name)) {
+        LOG_WARN("Failed to update session heartbeat for %s",
+                 player[player_id].name);
+      }
+      player[player_id].last_heartbeat = now;
+    }
   }
 }
 
@@ -1766,11 +1813,17 @@ int main(int argc, char** argv) {
     exit(1);
   }
 
+  init_server_id();
+  LOG_INFO("Server instance ID: %s", server_id);
   session_mgmt_init();
+  /* 清除同一伺服器識別碼可能殘留的舊工作階段（例如容器異常重啟後重用 PID） */
+  session_destroy_by_server(server_id);
   init_socket();
   init_variable();
   gps_processing();
 
+  session_destroy_by_server(server_id);
+  session_mgmt_cleanup();
   mongo_disconnect();
   return 0;
 }

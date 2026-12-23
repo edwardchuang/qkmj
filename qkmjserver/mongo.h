@@ -11,6 +11,8 @@
 
 #include <bson/bson.h>
 #include <mongoc/mongoc.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 #define MONGO_DB_NAME "qkmj"
 #define MONGO_APP_NAME "qkmj"
@@ -18,8 +20,6 @@
 #define MONGO_COLLECTION_LOGS "logs"
 #define MONGO_COLLECTION_COUNTERS "counters"
 #define MONGO_SEQUENCE_USERID "userid"
-
-#include <stdbool.h>
 
 /**
  * @brief Initializes the MongoDB driver and establishes a connection.
@@ -76,6 +76,22 @@ mongoc_cursor_t* mongo_find_documents(const char* db_name,
                                       const bson_t* filter);
 
 /**
+ * @brief 依查詢條件與選項（如排序、筆數限制）查詢多筆文件並回傳游標。
+ *
+ * 呼叫端於迭代完成後須呼叫 `mongoc_cursor_destroy()` 釋放游標資源。
+ *
+ * @param db_name 資料庫名稱。
+ * @param collection_name 集合名稱。
+ * @param filter 查詢條件 BSON 文件。
+ * @param opts 查詢選項 BSON 文件（可為 NULL，例如排序條件）。
+ * @return 成功時回傳新的 mongoc_cursor_t，失敗時回傳 NULL。
+ */
+mongoc_cursor_t* mongo_find_documents_with_opts(const char* db_name,
+                                                const char* collection_name,
+                                                const bson_t* filter,
+                                                const bson_t* opts);
+
+/**
  * @brief Updates a single document that matches the filter.
  *
  * @param db_name The name of the database.
@@ -109,6 +125,17 @@ bool mongo_replace_document(const char* db_name, const char* collection_name,
  */
 bool mongo_delete_document(const char* db_name, const char* collection_name,
                            const bson_t* filter);
+
+/**
+ * @brief 刪除所有符合查詢條件的文件。
+ *
+ * @param db_name 資料庫名稱。
+ * @param collection_name 集合名稱。
+ * @param filter 查詢條件 BSON 文件。
+ * @return 刪除成功回傳 true，否則回傳 false。
+ */
+bool mongo_delete_many(const char* db_name, const char* collection_name,
+                       const bson_t* filter);
 
 /**
  * @brief Counts the number of documents in a collection matching a filter.

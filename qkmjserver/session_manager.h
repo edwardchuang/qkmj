@@ -4,65 +4,35 @@
 #include <stdbool.h>
 #include <time.h>
 
-/* Session Status Constants */
+/* 工作階段狀態常數 */
 #define SESSION_STATUS_LOBBY "LOBBY"
 #define SESSION_STATUS_WAITING "WAITING"
 #define SESSION_STATUS_PLAYING "PLAYING"
 
-/**
- * Initialize the session manager (e.g., ensure indexes exist).
- * @return true on success.
- */
-bool session_mgmt_init();
+/* 初始化工作階段管理員（如確認資料庫索引存在） */
+bool session_mgmt_init(void);
 
-/**
- * Cleanup session manager resources.
- */
-void session_mgmt_cleanup();
+/* 清理工作階段管理員資源 */
+void session_mgmt_cleanup(void);
 
-/**
- * Register a user login (create a session).
- * 
- * @param username The player's username.
- * @param server_id Unique identifier for this server process.
- * @param ip Client IP address.
- * @param money Current money in cache.
- * @return true if successful.
- */
-bool session_create(const char *username, const char *server_id, const char *ip, long money);
+/* 建立或更新線上玩家登入工作階段（Upsert） */
+bool session_create(const char* username, const char* server_id,
+                    const char* ip, long money);
 
-/**
- * Remove a user session (logout).
- * 
- * @param username The player's username.
- * @return true if successful.
- */
-bool session_destroy(const char *username);
+/* 移除單一玩家的工作階段（登出或斷線） */
+bool session_destroy(const char* username);
 
-/**
- * Update the user's heartbeat/last_active time to prevent timeout.
- * 
- * @param username The player's username.
- * @return true if successful.
- */
-bool session_heartbeat(const char *username);
+/* 批量清除指定伺服器執行個體的所有工作階段（啟動清理或關機使用） */
+bool session_destroy_by_server(const char* server_id);
 
-/**
- * Update the user's current status and table.
- * 
- * @param username The player's username.
- * @param status The new status (e.g., "PLAYING").
- * @param table_leader The username of the table leader (or NULL if in lobby).
- * @return true if successful.
- */
-bool session_update_status(const char *username, const char *status, const char *table_leader);
+/* 更新玩家心跳與最後活躍時間 */
+bool session_heartbeat(const char* username);
 
-/**
- * Check if a user is currently online (has an active session).
- * 
- * @param username The player's username.
- * @return true if online.
- */
-bool session_is_online(const char *username);
+/* 更新玩家目前所處狀態與牌桌桌長（大廳時 table_leader 傳入 NULL） */
+bool session_update_status(const char* username, const char* status,
+                           const char* table_leader);
 
-#endif // SESSION_MANAGER_H
+/* 檢查指定玩家目前是否處於線上狀態 */
+bool session_is_online(const char* username);
+
+#endif  /* SESSION_MANAGER_H */

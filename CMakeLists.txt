@@ -178,6 +178,7 @@ if(BUILD_SERVER)
         qkmjserver/mjgps.c
         qkmjserver/mongo.c
         qkmjserver/mjgps_mongo_helpers.c
+        qkmjserver/user_repo.c
         qkmjserver/logger.c
         qkmjserver/session_manager.c
     )
@@ -200,6 +201,7 @@ if(BUILD_SERVER)
         qkmjserver/mjrec.c
         qkmjserver/mongo.c
         qkmjserver/mjgps_mongo_helpers.c
+        qkmjserver/user_repo.c
     )
 
     target_include_directories(mjrec PRIVATE

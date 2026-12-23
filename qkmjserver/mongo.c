@@ -1,88 +1,84 @@
 #include "mongo.h"
 
 #include <stdio.h>
-#include <unistd.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
-// Global MongoDB client and URI instances
+/* 全域 MongoDB 用戶端與 URI 執行個體 */
 static mongoc_client_t* client;
 static mongoc_uri_t* uri;
 
-/**
- * @brief Helper to detect system CA certificate bundle location.
- * 
- * Checks common locations on macOS (Homebrew) and Linux.
- * 
- * @return Path to the CA file if found, otherwise NULL.
- */
-static const char* detect_system_ca_file() {
-    static const char* search_paths[] = {
-        "/opt/homebrew/etc/openssl@3/cert.pem",   // macOS Homebrew (Apple Silicon)
-        "/usr/local/etc/openssl@1.1/cert.pem",    // macOS Homebrew (Intel)
-        "/etc/ssl/cert.pem",                      // macOS System / Some Linux
-        "/etc/pki/tls/certs/ca-bundle.crt",       // Fedora/RHEL/CentOS
-        "/etc/ssl/certs/ca-certificates.crt",     // Debian/Ubuntu/Gentoo
-        NULL
-    };
+/* 偵測系統 CA 憑證套件路徑（支援 macOS Homebrew 與常見 Linux 發行版） */
+static const char* detect_system_ca_file(void) {
+  static const char* kSearchPaths[] = {
+      "/opt/homebrew/etc/openssl@3/cert.pem", /* macOS Homebrew (Apple Silicon) */
+      "/usr/local/etc/openssl@1.1/cert.pem",  /* macOS Homebrew (Intel) */
+      "/etc/ssl/cert.pem",                    /* macOS 系統 / 部分 Linux */
+      "/etc/pki/tls/certs/ca-bundle.crt",     /* Fedora/RHEL/CentOS */
+      "/etc/ssl/certs/ca-certificates.crt",   /* Debian/Ubuntu/Gentoo */
+      NULL};
 
-    for (int i = 0; search_paths[i] != NULL; i++) {
-        if (access(search_paths[i], F_OK) == 0) {
-            return search_paths[i];
-        }
+  for (int i = 0; kSearchPaths[i] != NULL; i++) {
+    if (access(kSearchPaths[i], F_OK) == 0) {
+      return kSearchPaths[i];
     }
-    return NULL;
+  }
+  return NULL;
 }
 
-/**
- * @brief Initializes the MongoDB driver and establishes a connection.
- *
- * This function sets up the MongoDB C driver, parses the connection URI string,
- * and creates a new client instance. It should be called once before any other
- * database operations.
- *
- * @param uri_string The MongoDB connection string (e.g.,
- * "mongodb://localhost:27017").
- */
+/* 初始化 MongoDB 驅動程式並建立連線 */
 bool mongo_connect(const char* uri_string) {
+  if (uri_string == NULL || uri_string[0] == '\0') {
+    fprintf(stderr, "invalid empty MongoDB URI\n");
+    return false;
+  }
+
   mongoc_init();
 
   uri = mongoc_uri_new_with_error(uri_string, NULL);
   if (!uri) {
     fprintf(stderr, "failed to parse URI: %s\n", uri_string);
+    mongoc_cleanup();
     return false;
   }
 
-  // Enforce timeouts to prevent blocking the game loop indefinitely
+  /* 設定連線與查詢逾時，避免長時間阻塞主事件迴圈 */
   mongoc_uri_set_option_as_int32(uri, "socketTimeoutMS", 2000);
   mongoc_uri_set_option_as_int32(uri, "connectTimeoutMS", 2000);
   mongoc_uri_set_option_as_int32(uri, "serverSelectionTimeoutMS", 2000);
 
-  // Auto-detect CA file if not specified in URI.
-  // Priority:
-  // 1. SSL_CERT_FILE environment variable (if set and file exists)
-  // 2. System default paths (detect_system_ca_file)
-  // This fixes connection issues when running outside of debuggers/IDEs that don't inject cert paths.
-  if (!mongoc_uri_get_option_as_utf8(uri, "tlsCAFile", NULL)) {
-      const char* env_ca_file = getenv("SSL_CERT_FILE");
-      const char* ca_file = NULL;
+  /*
+   * 僅在實際啟用 TLS（mongoc_uri_get_tls 為 true 或 mongodb+srv:// 且未顯式停用）
+   * 時自動偵測並設定 tlsCAFile，避免本機純文字連線被強制啟用 TLS 而失敗。
+   */
+  bool tls_enabled = mongoc_uri_get_tls(uri);
+  if (!tls_enabled && strncmp(uri_string, "mongodb+srv://", 14) == 0 &&
+      !mongoc_uri_has_option(uri, "tls") &&
+      !mongoc_uri_has_option(uri, "ssl")) {
+    tls_enabled = true;
+  }
 
-      if (env_ca_file && access(env_ca_file, F_OK) == 0) {
-          ca_file = env_ca_file;
-      } else {
-          ca_file = detect_system_ca_file();
-      }
+  if (tls_enabled && !mongoc_uri_get_option_as_utf8(uri, "tlsCAFile", NULL)) {
+    const char* env_ca_file = getenv("SSL_CERT_FILE");
+    const char* ca_file = NULL;
 
-      if (ca_file) {
-          mongoc_uri_set_option_as_utf8(uri, "tlsCAFile", ca_file);
-          // Optional: Verify it was set (for debugging, though we lack a logger here)
-          // fprintf(stderr, "mongo_connect: Auto-detected tlsCAFile=%s\n", ca_file);
-      }
+    if (env_ca_file != NULL && access(env_ca_file, F_OK) == 0) {
+      ca_file = env_ca_file;
+    } else {
+      ca_file = detect_system_ca_file();
+    }
+
+    if (ca_file != NULL) {
+      mongoc_uri_set_option_as_utf8(uri, "tlsCAFile", ca_file);
+    }
   }
 
   client = mongoc_client_new_from_uri(uri);
   if (!client) {
     fprintf(stderr, "failed to create client\n");
     mongoc_uri_destroy(uri);
+    uri = NULL;
     mongoc_cleanup();
     return false;
   }
@@ -195,20 +191,11 @@ bson_t* mongo_find_document(const char* db_name, const char* collection_name,
   return doc;
 }
 
-/**
- * @brief Finds all documents matching a filter and returns a cursor.
- *
- * The caller is responsible for iterating through the cursor and destroying it
- * with mongoc_cursor_destroy() when finished.
- *
- * @param db_name The name of the database.
- * @param collection_name The name of the collection.
- * @param filter A BSON document specifying the query filter.
- * @return A new mongoc_cursor_t to iterate over the results, or NULL on error.
- */
-mongoc_cursor_t* mongo_find_documents(const char* db_name,
-                                      const char* collection_name,
-                                      const bson_t* filter) {
+/* 依查詢條件與選項查詢多筆文件並回傳游標 */
+mongoc_cursor_t* mongo_find_documents_with_opts(const char* db_name,
+                                                const char* collection_name,
+                                                const bson_t* filter,
+                                                const bson_t* opts) {
   mongoc_collection_t* collection;
   mongoc_cursor_t* cursor;
 
@@ -216,17 +203,24 @@ mongoc_cursor_t* mongo_find_documents(const char* db_name,
     fprintf(stderr, "MongoDB client not connected\n");
     return NULL;
   }
+  if (!db_name || !collection_name || !filter) {
+    fprintf(stderr, "Invalid arguments to mongo_find_documents_with_opts\n");
+    return NULL;
+  }
 
   collection = mongoc_client_get_collection(client, db_name, collection_name);
-  cursor = mongoc_collection_find_with_opts(collection, filter, NULL, NULL);
+  cursor = mongoc_collection_find_with_opts(collection, filter, opts, NULL);
 
-  // The collection object is destroyed here. This is generally safe as long
-  // as the cursor does not need to access the collection after its creation.
-  // For more complex scenarios, the collection's lifecycle might need to be
-  // managed by the caller alongside the cursor.
   mongoc_collection_destroy(collection);
 
   return cursor;
+}
+
+/* 依查詢條件查詢多筆文件並回傳游標 */
+mongoc_cursor_t* mongo_find_documents(const char* db_name,
+                                      const char* collection_name,
+                                      const bson_t* filter) {
+  return mongo_find_documents_with_opts(db_name, collection_name, filter, NULL);
 }
 
 /**
@@ -326,15 +320,35 @@ bool mongo_delete_document(const char* db_name, const char* collection_name,
   return retval;
 }
 
-/**
- * @brief Counts the number of documents in a collection matching a filter.
- *
- * @param db_name The name of the database.
- * @param collection_name The name of the collection.
- * @param filter A BSON document specifying the query filter. Use an empty
- *               BSON document to count all documents.
- * @return The number of matching documents, or -1 on error.
- */
+/* 刪除所有符合條件的文件 */
+bool mongo_delete_many(const char* db_name, const char* collection_name,
+                       const bson_t* filter) {
+  mongoc_collection_t* collection;
+  bson_error_t error;
+  bool retval;
+
+  if (!client) {
+    fprintf(stderr, "MongoDB client not connected\n");
+    return false;
+  }
+  if (!db_name || !collection_name || !filter) {
+    fprintf(stderr, "Invalid arguments to mongo_delete_many\n");
+    return false;
+  }
+
+  collection = mongoc_client_get_collection(client, db_name, collection_name);
+  retval =
+      mongoc_collection_delete_many(collection, filter, NULL, NULL, &error);
+
+  if (!retval) {
+    fprintf(stderr, "Delete many failed: %s\n", error.message);
+  }
+
+  mongoc_collection_destroy(collection);
+  return retval;
+}
+
+/* 計算集合中符合條件的文件筆數 */
 int64_t mongo_count_documents(const char* db_name, const char* collection_name,
                               const bson_t* filter) {
   mongoc_collection_t* collection;

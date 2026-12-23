@@ -13,8 +13,7 @@
 #include "mjgps.h"
 #include "mjgps_mongo_helpers.h"
 #include "mongo.h"
-
-struct player_record record;
+#include "user_repo.h"
 
 /* 清除標準輸入緩衝區直到換行或 EOF */
 static void clear_stdin_line(void) {
@@ -35,58 +34,6 @@ static void format_timestamp(time_t timestamp, char* buf, size_t buf_size) {
   } else {
     snprintf(buf, buf_size, "N/A");
   }
-}
-
-/* 依使用者名稱讀取帳號紀錄 */
-int read_user_name(const char* name) {
-  if (name == NULL) {
-    return 0;
-  }
-
-  bson_t* query = BCON_NEW("name", BCON_UTF8(name));
-  bson_t* doc = mongo_find_document(MONGO_DB_NAME, MONGO_COLLECTION_USERS, query);
-  bson_destroy(query);
-
-  if (doc != NULL) {
-    bson_to_record(doc, &record);
-    bson_destroy(doc);
-    return 1;
-  }
-  return 0;
-}
-
-/* 依使用者編號讀取帳號紀錄，找到回傳 1，否則清空並回傳 0 */
-int read_user_id(unsigned int id) {
-  bson_t* query = BCON_NEW("user_id", BCON_INT64((int64_t)id));
-  bson_t* doc = mongo_find_document(MONGO_DB_NAME, MONGO_COLLECTION_USERS, query);
-  bson_destroy(query);
-
-  if (doc != NULL) {
-    bson_to_record(doc, &record);
-    bson_destroy(doc);
-    return 1;
-  }
-  memset(&record, 0, sizeof(record));
-  return 0;
-}
-
-/* 將目前 record 寫回 MongoDB */
-void write_record(void) {
-  bson_t* query = BCON_NEW("user_id", BCON_INT64((int64_t)record.id));
-  bson_t* doc = record_to_bson(&record);
-
-  if (doc != NULL) {
-    mongo_replace_document(MONGO_DB_NAME, MONGO_COLLECTION_USERS, query, doc);
-    bson_destroy(doc);
-  }
-  bson_destroy(query);
-}
-
-/* 刪除指定 user_id 的帳號 */
-static void delete_user(unsigned int id) {
-  bson_t* query = BCON_NEW("user_id", BCON_INT64((int64_t)id));
-  mongo_delete_document(MONGO_DB_NAME, MONGO_COLLECTION_USERS, query);
-  bson_destroy(query);
 }
 
 /* 查詢並列印符合條件的使用者紀錄 */
@@ -168,8 +115,7 @@ static void print_record(void) {
       return;
   }
 
-  mongoc_cursor_t* cursor =
-      mongo_find_documents(MONGO_DB_NAME, MONGO_COLLECTION_USERS, query);
+  mongoc_cursor_t* cursor = user_repo_find_cursor(query);
   const bson_t* doc = NULL;
 
   if (cursor != NULL) {
@@ -201,6 +147,7 @@ static void print_record(void) {
 
 /* 修改指定使用者資料 */
 static void modify_user(void) {
+  struct player_record rec;
   int choice = 0;
   char name[40];
   char account[40];
@@ -213,7 +160,7 @@ static void modify_user(void) {
   }
   account[strcspn(account, "\n")] = '\0';
 
-  if (read_user_name(account) == 0) {
+  if (!user_repo_find_by_name(account, &rec)) {
     printf("查無此人\n");
     return;
   }
@@ -239,13 +186,13 @@ static void modify_user(void) {
         return;
       }
       name[strcspn(name, "\n")] = '\0';
-      strncpy(record.name, name, sizeof(record.name) - 1);
-      record.name[sizeof(record.name) - 1] = '\0';
-      printf("改名為 %s\n", record.name);
+      strncpy(rec.name, name, sizeof(rec.name) - 1);
+      rec.name[sizeof(rec.name) - 1] = '\0';
+      printf("改名為 %s\n", rec.name);
       break;
 
     case 2:
-      record.password[0] = '\0';
+      rec.password[0] = '\0';
       printf("密碼已重設!\n");
       break;
 
@@ -256,14 +203,17 @@ static void modify_user(void) {
         printf("輸入格式錯誤。\n");
         return;
       }
-      record.money = money;
+      rec.money = money;
       printf("金額更改為 %ld\n", money);
       break;
 
     default:
       return;
   }
-  write_record();
+
+  if (!user_repo_save(&rec)) {
+    fprintf(stderr, "儲存使用者資料失敗。\n");
+  }
 }
 
 int main(void) {
@@ -308,8 +258,11 @@ int main(void) {
           break;
         }
         if (id >= 0) {
-          delete_user((unsigned int)id);
-          printf("已刪除使用者 %d。\n", id);
+          if (user_repo_delete((unsigned int)id)) {
+            printf("已刪除使用者 %d。\n", id);
+          } else {
+            fprintf(stderr, "刪除使用者 %d 失敗。\n", id);
+          }
         }
         break;
 
