@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <cstdbool> 
 #include <algorithm> // Fix for bson-macros.h pulling in algorithm inside extern "C"
 
 extern "C" {

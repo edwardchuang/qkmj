@@ -14,7 +14,7 @@ env:
 
 jobs:
   # ----------------------------------------------------------------
-  # Job 1: Run Unit Tests
+  # Job 1: Build All Targets and Run Unit Tests
   # ----------------------------------------------------------------
   test:
     runs-on: ubuntu-latest
@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            cmake build-essential \
+            cmake build-essential pkg-config \
             libmongoc-dev libbson-dev \
             libcjson-dev libcurl4-openssl-dev \
             libncursesw5-dev
@@ -35,8 +35,8 @@ jobs:
       - name: Configure CMake
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 
-      - name: Build Tests
-        run: cmake --build build --target session_test test_ai test_logging
+      - name: Build All Targets
+        run: cmake --build build
 
       - name: Run Tests
         working-directory: build

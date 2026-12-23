@@ -24,30 +24,61 @@ void display_comment(char* msg) {
 }
 
 void wmvaddstr(WINDOW* win, int y, int x, char* str) {
+    (void)win;
     printf("[SCREEN] (%d,%d) %s\n", y, x, str);
 }
 
-void redraw_screen() {
+void redraw_screen(void) {
     printf("[SCREEN] Redraw\n");
 }
 
-// Mock ncurses attribute functions
-int wattr_on(WINDOW *win, attr_t attrs, void *opts) { return 0; }
-int wattr_off(WINDOW *win, attr_t attrs, void *opts) { return 0; }
+// 模擬 ncurses 屬性相關函式
+int wattr_on(WINDOW *win, attr_t attrs, void *opts) {
+    (void)win;
+    (void)attrs;
+    (void)opts;
+    return 0;
+}
+
+int wattr_off(WINDOW *win, attr_t attrs, void *opts) {
+    (void)win;
+    (void)attrs;
+    (void)opts;
+    return 0;
+}
 
 #undef mvwinch
 #undef mvwaddch
 
-int wmove(WINDOW *win, int y, int x) { return 0; }
-chtype winch(WINDOW *win) { return 0; }
-int waddch(WINDOW *win, const chtype ch) { return 0; }
-int wrefresh(WINDOW *win) { return 0; }
+int wmove(WINDOW *win, int y, int x) {
+    (void)win;
+    (void)y;
+    (void)x;
+    return 0;
+}
+
+chtype winch(WINDOW *win) {
+    (void)win;
+    return 0;
+}
+
+int waddch(WINDOW *win, const chtype ch) {
+    (void)win;
+    (void)ch;
+    return 0;
+}
+
+int wrefresh(WINDOW *win) {
+    (void)win;
+    return 0;
+}
 
 void write_msg(int fd, char* msg) {
+    (void)fd;
     printf("[WRITE_MSG] %s\n", msg);
 }
 
-int main() {
+int main(void) {
     printf("Starting connection test...\n");
     ai_init();
     ai_set_enabled(1); // Should trigger registration

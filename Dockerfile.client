@@ -9,7 +9,6 @@ RUN apk add --no-cache \
     ncurses-dev \
     cjson-dev \
     curl-dev \
-    mongo-c-driver-dev \
     linux-headers
 
 WORKDIR /src
@@ -17,7 +16,11 @@ WORKDIR /src
 COPY . .
 
 # Build only the client target (qkmj)
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+RUN cmake -S . -B build \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SERVER=OFF \
+    -DBUILD_TOOLS=OFF \
+    -DBUILD_TESTING=OFF \
     && cmake --build build --target qkmj
 
 # Stage 2: Runtime with TTYD

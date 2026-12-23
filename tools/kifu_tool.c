@@ -1,12 +1,17 @@
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <ctype.h>
+/* 跨平台引入 cJSON 標頭檔 */
+#ifdef HAVE_CJSON_CJSON_H
 #include <cjson/cJSON.h>
+#else
+#include <cJSON.h>
+#endif
 #include <mongoc/mongoc.h>
 #include "mongo.h"
-#include "qkmj.h"
 
 // Colors
 #define CLR_RESET  "\x1b[0m"
@@ -20,10 +25,7 @@
 
 static int debug_enabled = 0;
 
-// Global Match ID for display
-extern char current_match_id[64];
-
-// Mahjong Card Mapping
+// 麻將牌名對應表
 static const char* get_card_name(int card) {
     static char buf[32];
     static const char* zh_num[] = {"零", "一", "二", "三", "四", "五", "六", "七", "八", "九"};
@@ -37,11 +39,11 @@ static const char* get_card_name(int card) {
         case 31: return "東風"; case 32: return "南風"; case 33: return "西風"; case 34: return "北風";
         case 41: return "紅中"; case 42: return "白板"; case 43: return "青發";
     }
-    if (card >= 1 && card <= 9) { sprintf(buf, "%s萬", zh_num[card]); return buf; }
-    if (card >= 11 && card <= 19) { sprintf(buf, "%s索", zh_num[card-10]); return buf; }
-    if (card >= 21 && card <= 29) { sprintf(buf, "%s筒", zh_num[card-20]); return buf; }
+    if (card >= 1 && card <= 9) { snprintf(buf, sizeof(buf), "%s萬", zh_num[card]); return buf; }
+    if (card >= 11 && card <= 19) { snprintf(buf, sizeof(buf), "%s索", zh_num[card-10]); return buf; }
+    if (card >= 21 && card <= 29) { snprintf(buf, sizeof(buf), "%s筒", zh_num[card-20]); return buf; }
     if (card >= 51 && card <= 58) { return flower_names[card-51]; }
-    sprintf(buf, "%d", card);
+    snprintf(buf, sizeof(buf), "%d", card);
     return buf;
 }
 
@@ -101,7 +103,7 @@ void sanitize_mongo_json(cJSON *item) {
     }
 }
 
-void kifu_list() {
+void kifu_list(void) {
     mongoc_client_t *client;
     bson_error_t error;
     mongoc_collection_t *collection = get_logs_collection(&client);
@@ -165,8 +167,11 @@ void kifu_list() {
         if (bson_iter_init_find(&iter, doc, "moves")) moves = bson_iter_as_int64(&iter);
 
         time_t t = (time_t)(ts / 1000);
-        char time_buf[32];
-        strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", localtime(&t));
+        char time_buf[32] = "unknown";
+        struct tm *tm_info = localtime(&t);
+        if (tm_info) {
+            strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", tm_info);
+        }
 
         printf("%s | %s | %-6lld | ", mid, time_buf, (long long)moves); 
         
@@ -358,8 +363,8 @@ void kifu_show(const char* match_id) {
                 if (tais) printf("Tai: %s\n", tais);
 
                 int base = 0, tai_val = 0;
-                if (cJSON_HasObjectItem(data_obj, "base_value")) base = cJSON_GetNumberValue(cJSON_GetObjectItem(data_obj, "base_value"));
-                if (cJSON_HasObjectItem(data_obj, "tai_value")) tai_val = cJSON_GetNumberValue(cJSON_GetObjectItem(data_obj, "tai_value"));
+                if (cJSON_HasObjectItem(data_obj, "base_value")) base = (int)cJSON_GetNumberValue(cJSON_GetObjectItem(data_obj, "base_value"));
+                if (cJSON_HasObjectItem(data_obj, "tai_value")) tai_val = (int)cJSON_GetNumberValue(cJSON_GetObjectItem(data_obj, "tai_value"));
                 printf("Config: Base=%d, Tai=%d\n", base, tai_val);
 
                 cJSON *moneys = cJSON_GetObjectItem(data_obj, "moneys");
@@ -370,7 +375,7 @@ void kifu_show(const char* match_id) {
                         cJSON *m = cJSON_GetArrayItem(moneys, i);
                         const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(m, "name"));
                         int change = (int)cJSON_GetNumberValue(cJSON_GetObjectItem(m, "change_money"));
-                        printf("  %-10s : %s%d%s\n", name, (change >= 0 ? CLR_SUCCESS : CLR_ERROR), change, CLR_RESET);
+                        printf("  %-10s : %s%d%s\n", name ? name : "Unknown", (change >= 0 ? CLR_SUCCESS : CLR_ERROR), change, CLR_RESET);
                     }
                 }
                 cJSON_Delete(res);
@@ -477,7 +482,7 @@ void kifu_show(const char* match_id) {
     mongoc_client_destroy(client);
 }
 
-void print_help() {
+void print_help(void) {
     printf("%sKifu Tool Commands:%s\n", CLR_HEADER, CLR_RESET);
     printf("  %slist%s            : List 20 most recent matches\n", CLR_INFO, CLR_RESET);
     printf("  %sshow <id>%s       : Show move history and final result\n", CLR_INFO, CLR_RESET);
@@ -487,7 +492,7 @@ void print_help() {
     printf("  %sexit%s            : Exit tool\n", CLR_INFO, CLR_RESET);
 }
 
-int main() {
+int main(void) {
     char line[1024];
     
     printf("%s==========================================%s\n", CLR_HEADER, CLR_RESET);

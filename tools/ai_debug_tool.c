@@ -1,7 +1,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* 跨平台引入 cJSON 標頭檔 */
+#ifdef HAVE_CJSON_CJSON_H
 #include <cjson/cJSON.h>
+#else
+#include <cJSON.h>
+#endif
 #include "ai_client.h"
 #include "qkmj.h"
 
@@ -29,12 +34,15 @@ void print_json(const char* label, const char* json_str) {
 
 void print_decision(ai_decision_t d) {
     const char* actions[] = {"NONE", "DISCARD", "EAT", "PONG", "KANG", "WIN", "PASS"};
+    const int action_count = (int)(sizeof(actions) / sizeof(actions[0]));
+    const char* action_name =
+        (d.action >= 0 && (int)d.action < action_count) ? actions[d.action] : "UNKNOWN";
     const char* color = (d.action == AI_ACTION_NONE || d.action == AI_ACTION_PASS) ? CLR_WARN : CLR_SUCCESS;
 
     printf("\n%s╔══════════════════════════════════════╗%s\n", color, CLR_RESET);
     printf("%s║             AI DECISION              ║%s\n", color, CLR_RESET);
     printf("%s╠══════════════════════════════════════╣%s\n", color, CLR_RESET);
-    printf("%s║  %-10s : %-20s ║%s\n", color, "ACTION", actions[d.action], CLR_RESET);
+    printf("%s║  %-10s : %-20s ║%s\n", color, "ACTION", action_name, CLR_RESET);
     printf("%s║  %-10s : %-20d ║%s\n", color, "CARD", d.card, CLR_RESET);
     if (d.action == AI_ACTION_EAT) {
         char meld[20];
@@ -49,8 +57,8 @@ int main(int argc, char** argv) {
     printf("%s           QKMJ AI LIVE DEBUGGER          %s\n", CLR_HEADER, CLR_RESET);
     printf("%s==========================================%s\n\n", CLR_HEADER, CLR_RESET);
 
-    // Initialize mock state
-    strcpy((char*)my_name, "DebugUser");
+    // 初始化模擬狀態
+    snprintf((char*)my_name, sizeof(my_name), "DebugUser");
     my_sit = 1;
     table[1] = 1; // Mark seat 1 as active
     turn = 1;
@@ -103,3 +111,4 @@ int main(int argc, char** argv) {
     ai_cleanup();
     return 0;
 }
+

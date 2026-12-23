@@ -103,41 +103,91 @@ char table_card[6][17];
 WINDOW *stdscr = NULL;
 
 void write_msg(int fd, char* msg) {
-    // Mock implementation
+    (void)fd;
+    (void)msg;
 }
 
 void display_comment(char* msg) {
-    // Mock implementation
+    // 模擬顯示訊息
     printf("MOCK DISPLAY: %s\n", msg);
 }
 
 #ifndef LOGGING_TEST
 void wmvaddstr(WINDOW* win, int y, int x, char* str) {
-    // Mock implementation
+    (void)win;
+    (void)y;
+    (void)x;
+    (void)str;
 }
 #endif
 
-void redraw_screen() {
-    // Mock implementation
+void redraw_screen(void) {
+    // 模擬重繪畫面
 }
 
-// Mock ncurses attribute functions
-int wattr_on(WINDOW *win, attr_t attrs, void *opts) { return 0; }
-int wattr_off(WINDOW *win, attr_t attrs, void *opts) { return 0; }
+// 模擬 ncurses 屬性相關函式
+int wattr_on(WINDOW *win, attr_t attrs, void *opts) {
+    (void)win;
+    (void)attrs;
+    (void)opts;
+    return 0;
+}
+
+int wattr_off(WINDOW *win, attr_t attrs, void *opts) {
+    (void)win;
+    (void)attrs;
+    (void)opts;
+    return 0;
+}
 
 #undef mvwinch
 #undef mvwaddch
 
-// Mock underlying ncurses functions used by macros
-int wmove(WINDOW *win, int y, int x) { return 0; }
-chtype winch(WINDOW *win) { return 0; }
-int waddch(WINDOW *win, const chtype ch) { return 0; }
-int wrefresh(WINDOW *win) { return 0; }
+// 模擬 ncurses 底層巨集呼叫的函式
+int wmove(WINDOW *win, int y, int x) {
+    (void)win;
+    (void)y;
+    (void)x;
+    return 0;
+}
 
-// Missing mocks for test_logging
-int beep() { return 0; }
-int keypad(WINDOW *win, bool bf) { return 0; }
-int meta(WINDOW *win, bool bf) { return 0; }
-int waddnstr(WINDOW *win, const char *str, int n) { return 0; }
+chtype winch(WINDOW *win) {
+    (void)win;
+    return 0;
+}
 
-int my_getch() { return 0; }
+int waddch(WINDOW *win, const chtype ch) {
+    (void)win;
+    (void)ch;
+    return 0;
+}
+
+int wrefresh(WINDOW *win) {
+    (void)win;
+    return 0;
+}
+
+// 供 test_logging 使用的模擬函式
+int beep(void) { return 0; }
+
+int keypad(WINDOW *win, bool bf) {
+    (void)win;
+    (void)bf;
+    return 0;
+}
+
+int meta(WINDOW *win, bool bf) {
+    (void)win;
+    (void)bf;
+    return 0;
+}
+
+int waddnstr(WINDOW *win, const char *str, int n) {
+    (void)win;
+    (void)str;
+    (void)n;
+    return 0;
+}
+
+int my_getch(void) { return 0; }
+

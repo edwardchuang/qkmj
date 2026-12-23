@@ -1,8 +1,17 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+/* 跨平台引入 cJSON 標頭檔 */
+#ifdef HAVE_CJSON_CJSON_H
 #include <cjson/cJSON.h>
+#else
+#include <cJSON.h>
+#endif
 #include "ai_client.h"
 #include "qkmj.h"
 
@@ -21,8 +30,8 @@ char last_phase[16] = "";
 int last_card = -1;
 int last_from = 0;
 
-// Global mock state
-void init_mock_state() {
+// 初始化全域模擬狀態
+void init_mock_state(void) {
     memset(&player, 0, sizeof(player));
     memset(&pool, 0, sizeof(pool));
     memset(&info, 0, sizeof(info));
@@ -34,12 +43,12 @@ void init_mock_state() {
     info.dealer = 1;
     info.wind = 0; // East
     
-    strcpy((char*)my_name, "Sensei_Tester");
-    strcpy(player[1].name, "Sensei_Tester");
+    snprintf((char*)my_name, sizeof(my_name), "Sensei_Tester");
+    snprintf(player[1].name, sizeof(player[1].name), "Sensei_Tester");
     table[1] = 1; // Mark seat 1 as active in table mapping
 }
 
-void print_help() {
+void print_help(void) {
     printf("%sAvailable Commands:%s\n", CLR_HEADER, CLR_RESET);
     printf("  %shand <c1> <c2>...%s : Set your hand (0-33). Max 16.\n", CLR_INFO, CLR_RESET);
     printf("  %sname <new_name>%s   : Set player name.\n", CLR_INFO, CLR_RESET);
@@ -59,7 +68,7 @@ void print_help() {
     printf("  - If endpoint ends in ':query', Reasoning Engine mode is enabled.\n");
 }
 
-void print_status() {
+void print_status(void) {
     printf("%s--- Current Mock State ---%s\n", CLR_HEADER, CLR_RESET);
     printf("%sEndpoint:%s %s\n", CLR_INFO, CLR_RESET, ai_get_endpoint());
     printf("%sSeat:%s %d  %sDealer:%s %d  %sWind:%s %d\n", 
@@ -121,12 +130,12 @@ void handle_run(char* line) {
     char phase_str[16] = "";
     int card = -1;
     int from_seat = 0;
-    int n = sscanf(line, "run %s %d %d", phase_str, &card, &from_seat);
+    int n = sscanf(line, "run %15s %d %d", phase_str, &card, &from_seat);
     
     if (n < 2) {
         // Try to use last context
         if (last_card != -1) {
-            strcpy(phase_str, last_phase);
+            snprintf(phase_str, sizeof(phase_str), "%s", last_phase);
             card = last_card;
             from_seat = last_from;
             printf("%sUsing last context: %s %d %d%s\n", CLR_INFO, phase_str, card, from_seat, CLR_RESET);
@@ -158,7 +167,10 @@ void handle_run(char* line) {
     ai_decision_t d = ai_get_decision(phase, card, from_seat);
 
     const char* actions[] = {"NONE", "DISCARD", "EAT", "PONG", "KANG", "WIN", "PASS"};
-    printf("\n%s>>> AI DECISION: %s (card %d)%s\n", CLR_SUCCESS, actions[d.action], d.card, CLR_RESET);
+    const int action_count = (int)(sizeof(actions) / sizeof(actions[0]));
+    const char* action_name =
+        (d.action >= 0 && (int)d.action < action_count) ? actions[d.action] : "UNKNOWN";
+    printf("\n%s>>> AI DECISION: %s (card %d)%s\n", CLR_SUCCESS, action_name, d.card, CLR_RESET);
     if (d.action == AI_ACTION_EAT) {
         printf("%s>>> Meld cards: %d, %d%s\n", CLR_SUCCESS, d.meld_cards[0], d.meld_cards[1], CLR_RESET);
     }
@@ -205,7 +217,8 @@ void handle_json(const char* json_str) {
     cJSON *phase = cJSON_GetObjectItem(root, "phase");
     cJSON *new_card = cJSON_GetObjectItem(root, "new_card");
     if (cJSON_IsString(phase) && cJSON_IsNumber(new_card)) {
-        strncpy(last_phase, phase->valuestring, sizeof(last_phase)-1);
+        strncpy(last_phase, phase->valuestring, sizeof(last_phase) - 1);
+        last_phase[sizeof(last_phase) - 1] = '\0';
         last_card = new_card->valueint;
         last_from = 0;
         cJSON *fs = cJSON_GetObjectItem(root, "from_seat");
@@ -222,11 +235,11 @@ void handle_hand(char* line) {
     char *p = line + 4; // skip "hand"
     pool[my_sit].num = 0;
     while (*p) {
-        while (*p && !isdigit(*p)) p++;
+        while (*p && !isdigit((unsigned char)*p)) p++;
         if (!*p) break;
         if (pool[my_sit].num >= 16) break;
         pool[my_sit].card[pool[my_sit].num++] = atoi(p);
-        while (*p && isdigit(*p)) p++;
+        while (*p && isdigit((unsigned char)*p)) p++;
     }
     printf("%sHand updated.%s\n", CLR_SUCCESS, CLR_RESET);
 }
@@ -234,7 +247,7 @@ void handle_hand(char* line) {
 void handle_flag(char* line) {
     char type[16];
     int val = 0;
-    if (sscanf(line, "flag %s %d", type, &val) < 2) {
+    if (sscanf(line, "flag %15s %d", type, &val) < 2) {
         printf("%sUsage: flag <eat|pong|kang|win> <0|1>%s\n", CLR_WARN, CLR_RESET);
         return;
     }
@@ -248,16 +261,18 @@ void handle_flag(char* line) {
 
 void handle_name(char* line) {
     char new_name[50];
-    if (sscanf(line, "name %s", new_name) == 1) {
-        strncpy((char*)my_name, new_name, sizeof(my_name)-1);
-        strncpy(player[my_sit].name, new_name, sizeof(player[my_sit].name)-1);
+    if (sscanf(line, "name %49s", new_name) == 1) {
+        strncpy((char*)my_name, new_name, sizeof(my_name) - 1);
+        my_name[sizeof(my_name) - 1] = '\0';
+        strncpy(player[my_sit].name, new_name, sizeof(player[my_sit].name) - 1);
+        player[my_sit].name[sizeof(player[my_sit].name) - 1] = '\0';
         printf("%sPlayer name updated to: %s%s\n", CLR_SUCCESS, new_name, CLR_RESET);
     } else {
         printf("%sUsage: name <new_name>%s\n", CLR_WARN, CLR_RESET);
     }
 }
 
-int main() {
+int main(void) {
     char line[4096]; // Larger buffer for JSON pastes
     
     printf("%s==========================================%s\n", CLR_HEADER, CLR_RESET);
@@ -308,3 +323,4 @@ int main() {
     printf("Goodbye!\n");
     return 0;
 }
+

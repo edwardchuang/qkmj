@@ -20,12 +20,15 @@ qkmj
 mjgps
 mjrec
 build/
+build_*/
 CMakeFiles/
+cmake_install.cmake
 **/__pycache__/
 firebase-debug.log
 Testing/
 CMakeCache.txt
 agent/version.py
+agent/.env
 
 .gemini/
 gha-creds-*.json

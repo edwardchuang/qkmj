@@ -8,7 +8,12 @@ extern "C" {
 #include "protocol.h"
 #include "misc.h"
 #include "ai_client.h"
+/* 跨平台引入 cJSON 標頭檔 */
+#ifdef HAVE_CJSON_CJSON_H
 #include <cjson/cJSON.h>
+#else
+#include <cJSON.h>
+#endif
 }
 
 // Global for capturing sent logs
@@ -16,6 +21,7 @@ static std::vector<std::pair<int, std::string>> captured_json;
 
 // Mock send_json
 extern "C" int send_json(int fd, int msg_id, cJSON* data) {
+    (void)fd;
     if (!data) {
         return 0;
     }
@@ -39,12 +45,14 @@ protected:
         memset(&info, 0, sizeof(info));
         memset(table, 0, sizeof(table));
         
-        strncpy((char*)my_name, "TestUser", sizeof(my_name));
+        strncpy((char*)my_name, "TestUser", sizeof(my_name) - 1);
+        my_name[sizeof(my_name) - 1] = '\0';
         my_sit = 1;
         table[1] = 1;
         gps_sockfd = 123;
         
-        strncpy(current_match_id, "TEST-MATCH-123", sizeof(current_match_id));
+        strncpy(current_match_id, "TEST-MATCH-123", sizeof(current_match_id) - 1);
+        current_match_id[sizeof(current_match_id) - 1] = '\0';
         info.wind = 1;
         info.dealer = 2;
     }
@@ -57,7 +65,7 @@ TEST_F(LoggingTest, SendGameLogBasic) {
     send_game_log("TestMove", 23, extra);
     cJSON_Delete(extra);
     
-    ASSERT_EQ(captured_json.size(), 1);
+    ASSERT_EQ(captured_json.size(), 1U);
     EXPECT_EQ(captured_json[0].first, 901);
     
     cJSON* log = cJSON_Parse(captured_json[0].second.c_str());
@@ -86,7 +94,7 @@ TEST_F(LoggingTest, MultipleLogs) {
     send_game_log("Move1", 1, NULL);
     send_game_log("Move2", 2, NULL);
     
-    ASSERT_EQ(captured_json.size(), 2);
+    ASSERT_EQ(captured_json.size(), 2U);
     
     cJSON* log1 = cJSON_Parse(captured_json[0].second.c_str());
     cJSON* log2 = cJSON_Parse(captured_json[1].second.c_str());
@@ -106,7 +114,7 @@ TEST_F(LoggingTest, PassActionOptions) {
     
     write_check(0); // Pass
     
-    ASSERT_EQ(captured_json.size(), 1);
+    ASSERT_EQ(captured_json.size(), 1U);
     cJSON* log = cJSON_Parse(captured_json[0].second.c_str());
     
     EXPECT_STREQ(cJSON_GetObjectItem(log, "action")->valuestring, "Pass");
@@ -133,9 +141,9 @@ TEST_F(LoggingTest, MatchIdFormat) {
     unsigned int salt = 0xABCD;
     snprintf(match_id, sizeof(match_id), "%08X%04X", rev_ts, (unsigned int)((player_id ^ salt) & 0xFFFF));
     
-    EXPECT_EQ(strlen(match_id), 12);
+    EXPECT_EQ(strlen(match_id), 12U);
     // Should be all hex (0-9, A-F)
     for(int i=0; i<12; i++) {
-        EXPECT_TRUE(isxdigit(match_id[i]));
+        EXPECT_TRUE(isxdigit((unsigned char)match_id[i]));
     }
 }
