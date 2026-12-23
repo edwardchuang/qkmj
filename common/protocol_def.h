@@ -1,7 +1,7 @@
 #ifndef QKMJ_PROTOCOL_DEF_H
 #define QKMJ_PROTOCOL_DEF_H
 
-/* Client -> GPS Server (mjgps) */
+/* 客戶端 -> GPS 伺服器 (mjgps) */
 #define MSG_GET_USERNAME     99
 #define MSG_CHECK_VERSION    100
 #define MSG_LOGIN            101
@@ -26,32 +26,33 @@
 #define MSG_WIN_GAME         20
 #define MSG_FIND_USER        21
 #define MSG_GAME_RECORD      900
+#define MSG_LOG_TRACE        901  /* AI 決策與遊戲軌跡紀錄 */
 #define MSG_LEAVE            200
 #define MSG_STATUS           201
 #define MSG_KICK_USER        202
 #define MSG_LEAVE_TABLE_GPS  205
 #define MSG_SHUTDOWN         500
 
-/* GPS Server -> Client */
+/* GPS 伺服器 -> 客戶端 */
 #define MSG_TEXT_MESSAGE     101
-#define MSG_LOGIN_OK         2   /* Originally 002 */
-#define MSG_WELCOME          3   /* Originally 003 */
-#define MSG_PASSWORD_FAIL    4   /* Originally 004 */
-#define MSG_NEW_USER         5   /* Originally 005 */
-#define MSG_DUPLICATE_LOGIN  6   /* Originally 006 */
-#define MSG_VERSION_ERROR    10  /* Originally 010 */
-#define MSG_JOIN_INFO        11  /* Originally 011 */
-#define MSG_OPEN_OK          12  /* Originally 012 */
+#define MSG_LOGIN_OK         2   /* 原為 002 */
+#define MSG_WELCOME          3   /* 原為 003 */
+#define MSG_PASSWORD_FAIL    4   /* 原為 004 */
+#define MSG_NEW_USER         5   /* 原為 005 */
+#define MSG_DUPLICATE_LOGIN  6   /* 原為 006 */
+#define MSG_VERSION_ERROR    10  /* 原為 010 */
+#define MSG_JOIN_INFO        11  /* 原為 011 */
+#define MSG_OPEN_OK          12  /* 原為 012 */
 #define MSG_UPDATE_MONEY     120
-/* MSG_KICK (200) is same as Client->Server */
+/* MSG_KICK (200) 與客戶端 -> 伺服器之 MSG_LEAVE 共用代碼 */
 #define MSG_JOIN_NOTIFY      211
 
-/* Client <-> Table Server (P2P) */
-/* MSG_CHAT (101) same ID as Text Message */
+/* 客戶端 <-> 牌桌伺服器 (P2P) */
+/* MSG_CHAT (101) 與 MSG_TEXT_MESSAGE 共用代碼 */
 #define MSG_ACTION_CHAT      102
 #define MSG_AI_MODE          130
 #define MSG_LEADER_LEAVE     199
-/* MSG_LEAVE (200) same as above */
+/* MSG_LEAVE (200) 同上 */
 #define MSG_NEW_COMER_INFO   201
 #define MSG_UPDATE_MONEY_P2P 202
 #define MSG_OTHER_INFO       203
@@ -87,4 +88,4 @@
 #define MSG_FLOWER           525
 #define MSG_SHOW_EPK         530
 
-#endif /* PROTOCOL_DEF_H */
+#endif  /* QKMJ_PROTOCOL_DEF_H */
