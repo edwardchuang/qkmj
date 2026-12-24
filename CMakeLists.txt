@@ -338,10 +338,12 @@ if(BUILD_TESTING)
     )
 
     add_test(NAME AIClientTest COMMAND test_ai)
+    set_tests_properties(AIClientTest PROPERTIES LABELS "unit")
 
-    # AI 連線測試執行檔
+    # AI 連線測試執行檔（共用 mock_qkmj.c 模擬全域變數與 ncurses 介面）
     add_executable(conn_test
         tests/connection_test.c
+        tests/mock_qkmj.c
         qkmjclient/ai_client.c
     )
 
@@ -379,6 +381,7 @@ if(BUILD_TESTING)
     )
 
     add_test(NAME SessionManagerTest COMMAND session_test)
+    set_tests_properties(SessionManagerTest PROPERTIES LABELS "integration;mongo")
 
     # 遊戲紀錄日誌測試（test_logging.cpp 自行實作 mock send_json，故僅引入 common 標頭而不連結 qkmj_common）
     add_executable(test_logging
@@ -405,6 +408,7 @@ if(BUILD_TESTING)
     )
 
     add_test(NAME LoggingTest COMMAND test_logging)
+    set_tests_properties(LoggingTest PROPERTIES LABELS "unit")
 
     # 共用協定層單元測試
     add_executable(test_protocol
@@ -419,6 +423,7 @@ if(BUILD_TESTING)
     )
 
     add_test(NAME ProtocolTest COMMAND test_protocol)
+    set_tests_properties(ProtocolTest PROPERTIES LABELS "unit")
 
     # 麻將核心規則與台數計算單元測試
     add_executable(test_mahjong_rules
@@ -441,4 +446,5 @@ if(BUILD_TESTING)
     )
 
     add_test(NAME MahjongRulesTest COMMAND test_mahjong_rules)
+    set_tests_properties(MahjongRulesTest PROPERTIES LABELS "unit")
 endif()
