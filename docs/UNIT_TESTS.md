@@ -65,7 +65,7 @@ ctest --test-dir build -L unit --output-on-failure
 
 ### 1.4 `MahjongRulesTest` (`test_mahjong_rules`)
 *   **Source:** `tests/test_mahjong_rules.cpp` (links `qkmjclient/check.c`, `qkmjclient/chkmake.c`, `tests/mock_qkmj.c`, `qkmj_common`)
-*   **Coverage (33 test cases):**
+*   **Coverage (38 test cases):**
     *   Claim & flower logic (`check.c`): `search_card`, `check_eat` (next-player-only, low/mid/high, terminals, cross-suit/honor rejection), `check_pong`, `check_kang` (concealed & add-to-pong), `check_card`, `check_flower`, `check_begin_flower`.
     *   Claim adjudication (`compare_check`): `Win > Kang > Pong > Eat` priority, multi-winner Ron turn order, Kang variants (`3` / `11` / `12`), and remote broadcasts over `socketpair`.
     *   Hand decomposition & Taiwan 16-tile scoring (`chkmake.c`): valid/invalid winning hands, multi-decomposition selection, and all `check_tai` scoring patterns (Dealer, Menqing, Self-Draw, Winds, Dragons, Flowers & Flower Sets, PingHu, Outside Hands, Concealed Triplets, Kangs, Flushes, Three Dragons, Four Winds, All Honors, Heaven/Earth/Human Win, Consecutive Dealer).
