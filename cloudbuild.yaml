@@ -1,3 +1,7 @@
+substitutions:
+  _REGION: asia-east1
+  _AR_REPO: qkmj-repo
+
 steps:
   # -------------------------------------------------------------------------
   # 1. Build Server Image (mjgps)
@@ -6,8 +10,8 @@ steps:
     args: [
       'build',
       '-f', 'Dockerfile.server',
-      '-t', 'gcr.io/$PROJECT_ID/qkmj-server:$COMMIT_SHA',
-      '-t', 'gcr.io/$PROJECT_ID/qkmj-server:latest',
+      '-t', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-server:$COMMIT_SHA',
+      '-t', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-server:latest',
       '.'
     ]
 
@@ -18,26 +22,26 @@ steps:
     args: [
       'build',
       '-f', 'Dockerfile.client',
-      '-t', 'gcr.io/$PROJECT_ID/qkmj-client:$COMMIT_SHA',
-      '-t', 'gcr.io/$PROJECT_ID/qkmj-client:latest',
+      '-t', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-client:$COMMIT_SHA',
+      '-t', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-client:latest',
       '.'
     ]
 
   # -------------------------------------------------------------------------
-  # 3. Push Images to Container Registry
+  # 3. Push Images to Artifact Registry
   # -------------------------------------------------------------------------
   - name: 'gcr.io/cloud-builders/docker'
-    args: ['push', 'gcr.io/$PROJECT_ID/qkmj-server:$COMMIT_SHA']
+    args: ['push', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-server:$COMMIT_SHA']
   - name: 'gcr.io/cloud-builders/docker'
-    args: ['push', 'gcr.io/$PROJECT_ID/qkmj-client:$COMMIT_SHA']
+    args: ['push', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-client:$COMMIT_SHA']
   - name: 'gcr.io/cloud-builders/docker'
-    args: ['push', 'gcr.io/$PROJECT_ID/qkmj-server:latest']
+    args: ['push', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-server:latest']
   - name: 'gcr.io/cloud-builders/docker'
-    args: ['push', 'gcr.io/$PROJECT_ID/qkmj-client:latest']
+    args: ['push', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-client:latest']
 
   # -------------------------------------------------------------------------
   # 4. Deploy Client to Cloud Run
-  # 
+  #
   # Note: You must set SERVER_IP manually in Cloud Run variables after first deploy,
   # or use a fixed IP/DNS for your GCE server.
   # We default to a placeholder or existing env var.
@@ -49,9 +53,9 @@ steps:
       - 'deploy'
       - 'qkmj-client'
       - '--image'
-      - 'gcr.io/$PROJECT_ID/qkmj-client:$COMMIT_SHA'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-client:$COMMIT_SHA'
       - '--region'
-      - 'asia-east1'
+      - '${_REGION}'
       - '--platform'
       - 'managed'
       - '--allow-unauthenticated'
@@ -62,9 +66,9 @@ steps:
       # We don't overwrite env vars here to preserve existing configuration (SERVER_IP)
       # unless this is a fresh deploy.
 
-# Store images
+# Store images in Artifact Registry
 images:
-  - 'gcr.io/$PROJECT_ID/qkmj-server:$COMMIT_SHA'
-  - 'gcr.io/$PROJECT_ID/qkmj-client:$COMMIT_SHA'
-  - 'gcr.io/$PROJECT_ID/qkmj-server:latest'
-  - 'gcr.io/$PROJECT_ID/qkmj-client:latest'
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-server:$COMMIT_SHA'
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-client:$COMMIT_SHA'
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-server:latest'
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/qkmj-client:latest'

@@ -4,7 +4,7 @@ provider "google" {
   zone    = var.zone
 }
 
-# 1. Firewall Rule: Allow Game Port (7001)
+# 1. Firewall Rule: Allow Game Port (7001) from internal VPC / VPC Connector only
 resource "google_compute_firewall" "allow_qkmj" {
   name    = "allow-qkmj-server"
   network = "default"
@@ -14,7 +14,7 @@ resource "google_compute_firewall" "allow_qkmj" {
     ports    = ["7001"]
   }
 
-  source_ranges = ["0.0.0.0/0"]
+  source_ranges = var.allowed_source_ranges
   target_tags   = ["qkmj-server"]
 }
 
@@ -43,7 +43,7 @@ resource "google_artifact_registry_repository" "qkmj_repo" {
 resource "google_compute_instance" "qkmj_server" {
   name         = "qkmj-server"
   machine_type = "e2-medium" # Cost-effective but capable
-  tags         = ["qkmj-server", "http-server"]
+  tags         = ["qkmj-server"]
 
   boot_disk {
     initialize_params {
@@ -97,7 +97,7 @@ resource "google_compute_instance" "qkmj_server" {
 # 5. Serverless VPC Access Connector (to reach GCE Internal IP)
 resource "google_vpc_access_connector" "connector" {
   name          = "qkmj-vpc-connector"
-  ip_cidr_range = "10.8.0.0/28"
+  ip_cidr_range = var.vpc_connector_cidr
   network       = "default"
   region        = var.region
 }
@@ -109,6 +109,8 @@ resource "google_cloud_run_v2_service" "qkmj_client" {
   ingress  = "INGRESS_TRAFFIC_ALL"
 
   template {
+    timeout = "3600s"
+
     vpc_access {
       connector = google_vpc_access_connector.connector.id
       egress    = "ALL_TRAFFIC"
@@ -116,21 +118,49 @@ resource "google_cloud_run_v2_service" "qkmj_client" {
 
     containers {
       image = "${var.region}-docker.pkg.dev/${var.project_id}/qkmj-repo/qkmj-client:latest"
-      
+
       ports {
         container_port = 8080
       }
 
       env {
         name  = "SERVER_IP"
-        value = google_compute_instance.qkmj_server.network_interface.0.network_ip
+        value = google_compute_instance.qkmj_server.network_interface[0].network_ip
       }
+
       env {
         name  = "SERVER_PORT"
         value = "7001"
+      }
+
+      dynamic "env" {
+        for_each = var.ai_mode != "" ? [var.ai_mode] : []
+        content {
+          name  = "AI_MODE"
+          value = env.value
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.ai_endpoint != "" ? [var.ai_endpoint] : []
+        content {
+          name  = "AI_ENDPOINT"
+          value = env.value
+        }
       }
     }
   }
 
   depends_on = [google_compute_instance.qkmj_server]
+}
+
+# 7. Optional Public Access for Cloud Run Client
+resource "google_cloud_run_v2_service_iam_member" "public_invoker" {
+  count = var.allow_unauthenticated ? 1 : 0
+
+  project  = google_cloud_run_v2_service.qkmj_client.project
+  location = google_cloud_run_v2_service.qkmj_client.location
+  name     = google_cloud_run_v2_service.qkmj_client.name
+  role     = "roles/run.invoker"
+  member   = "allUsers"
 }

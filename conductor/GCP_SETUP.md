@@ -69,6 +69,9 @@ gcloud projects add-iam-policy-binding $PROJECT_ID \
     --role="roles/storage.admin"
 
 # Service Account User (Needed to deploy Cloud Run & Agents)
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+    --member="serviceAccount:github-actions-deploy@$PROJECT_ID.iam.gserviceaccount.com" \
+    --role="roles/iam.serviceAccountUser"
 ```
 
 ### 3. Configure Workload Identity Federation

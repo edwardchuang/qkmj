@@ -19,7 +19,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     env:
-      MONGO_URI: "mongodb://localhost:27017/?tls=false"
+      MONGO_URI: "mongodb://localhost:27017"
     steps:
       - uses: actions/checkout@v4
 
@@ -36,22 +36,26 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 
       - name: Build All Targets
-        run: cmake --build build
+        run: cmake --build build -j$(nproc)
 
       - name: Run Tests
         working-directory: build
-        # We skip session_test in CI if Mongo is not available, OR we can spin up a Mongo service container
-        run: |
-          ctest -V
-    
-    # Optional: Spin up MongoDB service for integration tests
+        run: ctest --output-on-failure -V
+
+      - name: Run Integration Tests
+        env:
+          QKMJ_BUILD_DIR: build
+          MONGO_URI: "mongodb://localhost:27017"
+          REQUIRE_INTEGRATION_TESTS: "1"
+        run: python3 -m unittest discover -s tests/integration -v
+
     services:
       mongo:
-        image: mongo:5.0
+        image: mongo:7.0
         ports:
           - 27017:27017
         options: >-
-          --health-cmd mongo
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\").ok'"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -74,6 +78,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Log in to the Container registry
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -81,7 +86,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Google Auth
-        if: env.HAS_GCP_SECRET == 'true'
+        if: github.event_name != 'pull_request' && env.HAS_GCP_SECRET == 'true'
         id: auth
         uses: google-github-actions/auth@v2
         with:
@@ -92,11 +97,11 @@ jobs:
           # If only credentials_json is set, it will use that.
 
       - name: Set up Cloud SDK
-        if: env.HAS_GCP_SECRET == 'true'
+        if: github.event_name != 'pull_request' && env.HAS_GCP_SECRET == 'true'
         uses: google-github-actions/setup-gcloud@v2
 
       - name: Configure Docker for Artifact Registry
-        if: env.HAS_GCP_SECRET == 'true'
+        if: github.event_name != 'pull_request' && env.HAS_GCP_SECRET == 'true'
         run: gcloud auth configure-docker ${{ env.GCP_REGION }}-docker.pkg.dev
 
       - name: Extract metadata (tags, labels) for Docker
@@ -105,30 +110,30 @@ jobs:
         with:
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-            ${{ env.HAS_GCP_SECRET == 'true' && format('{0}-docker.pkg.dev/{1}/{2}/qkmj', env.GCP_REGION, secrets.GCP_PROJECT_ID, env.GAR_REPO) || '' }}
+            ${{ github.event_name != 'pull_request' && env.HAS_GCP_SECRET == 'true' && format('{0}-docker.pkg.dev/{1}/{2}/qkmj', env.GCP_REGION, secrets.GCP_PROJECT_ID, env.GAR_REPO) || '' }}
 
-      # Build & Push Server
+      # Build & Push Server (on PRs, validate Docker build without pushing)
       - name: Build and push Server
         uses: docker/build-push-action@v5
         with:
           context: .
           file: Dockerfile.server
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-server:latest
-            ${{ env.HAS_GCP_SECRET == 'true' && format('{0}-docker.pkg.dev/{1}/{2}/qkmj-server:latest', env.GCP_REGION, secrets.GCP_PROJECT_ID, env.GAR_REPO) || '' }}
+            ${{ github.event_name != 'pull_request' && env.HAS_GCP_SECRET == 'true' && format('{0}-docker.pkg.dev/{1}/{2}/qkmj-server:latest', env.GCP_REGION, secrets.GCP_PROJECT_ID, env.GAR_REPO) || '' }}
           labels: ${{ steps.meta.outputs.labels }}
 
-      # Build & Push Client
+      # Build & Push Client (on PRs, validate Docker build without pushing)
       - name: Build and push Client
         uses: docker/build-push-action@v5
         with:
           context: .
           file: Dockerfile.client
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-client:latest
-            ${{ env.HAS_GCP_SECRET == 'true' && format('{0}-docker.pkg.dev/{1}/{2}/qkmj-client:latest', env.GCP_REGION, secrets.GCP_PROJECT_ID, env.GAR_REPO) || '' }}
+            ${{ github.event_name != 'pull_request' && env.HAS_GCP_SECRET == 'true' && format('{0}-docker.pkg.dev/{1}/{2}/qkmj-client:latest', env.GCP_REGION, secrets.GCP_PROJECT_ID, env.GAR_REPO) || '' }}
           labels: ${{ steps.meta.outputs.labels }}
 
   # ----------------------------------------------------------------
